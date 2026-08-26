@@ -1,428 +1,381 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Vasler - Proxy Collector</title>
+    <meta name="color-scheme" content="dark light">
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>Vasler — Proxy Collector</title>
     <link rel="stylesheet" href="./styles.css">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 </head>
-<body>
-    <div id="app">
-        <!-- Custom Title Bar -->
-        <header id="titleBar">
-            <div class="title-bar-left">
-                <span class="app-icon">🚀</span>
-                <span class="app-title">Vasler</span>
-                <span class="app-version">v1.0.0</span>
-            </div>
-            <div class="title-bar-right">
-                <button id="minimizeBtn" class="title-btn">─</button>
-                <button id="maximizeBtn" class="title-btn">☐</button>
-                <button id="closeBtn" class="title-btn close-btn">✕</button>
-            </div>
-        </header>
+<body data-theme="dark">
+<div id="app">
 
-        <!-- Main Layout -->
-        <div class="main-layout">
-            <nav class="sidebar">
-                <div class="sidebar-item active" data-tab="collector">
-                    <span class="sidebar-icon">📥</span>
-                    <span>Collector</span>
-                </div>
-                <div class="sidebar-item" data-tab="results">
-                    <span class="sidebar-icon">📋</span>
-                    <span>Results</span>
-                </div>
-                <div class="sidebar-item" data-tab="pinger">
-                    <span class="sidebar-icon">📡</span>
-                    <span>Pinger</span>
-                </div>
-                <div class="sidebar-item" data-tab="output">
-                    <span class="sidebar-icon">📁</span>
-                    <span>Output</span>
-                </div>
-                <div class="sidebar-item" data-tab="repositories">
-                    <span class="sidebar-icon">📂</span>
-                    <span>Repositories</span>
-                </div>
-                <div class="sidebar-item" data-tab="settings">
-                    <span class="sidebar-icon">⚙️</span>
-                    <span>Settings</span>
-                </div>
-            </nav>
-
-            <div class="content-area">
-
-                <!-- COLLECTOR TAB -->
-                <div class="tab-content active" id="tab-collector">
-                    <h2>📥 Proxy Collector</h2>
-                    
-                    <div class="status-panel">
-                        <div class="status-main">
-                            <span id="statusIcon" class="status-icon">⏸️</span>
-                            <span id="statusMessage" class="status-message">Ready</span>
-                        </div>
-                        <div class="status-details">
-                            <span id="statusRepo">📁 Repository: -</span>
-                            <span id="statusProxies">🌐 Proxies: 0</span>
-                            <span id="statusConfigs">📋 Configs: 0</span>
-                            <span id="collectionStatus" style="color:#8b949e;">⏸️ Idle</span>
-                        </div>
-                    </div>
-
-                    <div class="collector-settings">
-                        <div class="setting-row">
-                            <label>🔌 Protocols</label>
-                            <div class="protocol-group" id="protocolsContainer">
-                                <label><input type="checkbox" value="http" checked> HTTP</label>
-                                <label><input type="checkbox" value="https"> HTTPS</label>
-                                <label><input type="checkbox" value="socks4"> SOCKS4</label>
-                                <label><input type="checkbox" value="socks5" checked> SOCKS5</label>
-                                <label><input type="checkbox" value="mtproto"> MTProto</label>
-                                <label><input type="checkbox" value="v2ray"> V2Ray</label>
-                            </div>
-                        </div>
-                        <div class="setting-row">
-                            <label>🔢 Ports</label>
-                            <input type="text" id="ports" placeholder="Leave empty for all ports">
-                        </div>
-                        <div class="setting-row">
-                            <label>🏓 Ping Times</label>
-                            <input type="number" id="pingTimes" value="1" min="1" max="5">
-                            <label style="min-width:auto; margin-left:20px;">⏱️ Timeout (s)</label>
-                            <input type="number" id="timeout" value="10" min="5" max="30">
-                        </div>
-                        <div class="action-row">
-                            <button id="startBtn" class="btn-start">▶ Start Collection</button>
-                            <button id="stopBtn" class="btn-stop" disabled>⏹ Stop</button>
-                            <button id="refreshBtn">🔄 Refresh</button>
-                        </div>
-                    </div>
-                    <div class="progress-container">
-                        <div class="progress-bar"><div id="progressFill" class="progress-fill" style="width:0%"></div></div>
-                        <span id="progressText">0%</span>
-                    </div>
-                </div>
-
-                <!-- RESULTS TAB -->
-                <div class="tab-content" id="tab-results">
-                    <h2>📋 Collection Results</h2>
-                    <div class="results-summary" id="resultsSummary">
-                        <span>🔄 Run collection to see results...</span>
-                    </div>
-                    <div class="results-scroll-container">
-                        <div class="result-section">
-                            <div class="result-section-header">
-                                <span class="result-section-title">⚡ VLess Configs</span>
-                                <span class="result-count" id="vlessCount">0</span>
-                                <button class="copy-btn" data-target="vlessList">📄 Copy</button>
-                                <button class="more-btn" data-target="vlessList" data-type="vless">More</button>
-                            </div>
-                            <textarea id="vlessList" class="result-textarea" readonly placeholder="No VLess configs found..."></textarea>
-                        </div>
-                        <div class="result-section">
-                            <div class="result-section-header">
-                                <span class="result-section-title">🔮 VMess Configs</span>
-                                <span class="result-count" id="vmessCount">0</span>
-                                <button class="copy-btn" data-target="vmessList">📄 Copy</button>
-                                <button class="more-btn" data-target="vmessList" data-type="vmess">More</button>
-                            </div>
-                            <textarea id="vmessList" class="result-textarea" readonly placeholder="No VMess configs found..."></textarea>
-                        </div>
-                        <div class="result-section">
-                            <div class="result-section-header">
-                                <span class="result-section-title">🛡️ Trojan Configs</span>
-                                <span class="result-count" id="trojanCount">0</span>
-                                <button class="copy-btn" data-target="trojanList">📄 Copy</button>
-                                <button class="more-btn" data-target="trojanList" data-type="trojan">More</button>
-                            </div>
-                            <textarea id="trojanList" class="result-textarea" readonly placeholder="No Trojan configs found..."></textarea>
-                        </div>
-                        <div class="result-section">
-                            <div class="result-section-header">
-                                <span class="result-section-title">🌊 Shadowsocks Configs</span>
-                                <span class="result-count" id="ssCount">0</span>
-                                <button class="copy-btn" data-target="ssList">📄 Copy</button>
-                                <button class="more-btn" data-target="ssList" data-type="shadowsocks">More</button>
-                            </div>
-                            <textarea id="ssList" class="result-textarea" readonly placeholder="No Shadowsocks configs found..."></textarea>
-                        </div>
-                        <div class="result-section">
-                            <div class="result-section-header">
-                                <span class="result-section-title">📦 Other Configs</span>
-                                <span class="result-count" id="otherConfigsCount">0</span>
-                                <button class="copy-btn" data-target="otherConfigsList">📄 Copy</button>
-                                <button class="more-btn" data-target="otherConfigsList" data-type="other">More</button>
-                            </div>
-                            <textarea id="otherConfigsList" class="result-textarea" readonly placeholder="No other configs found..."></textarea>
-                        </div>
-                        <div class="result-section">
-                            <div class="result-section-header">
-                                <span class="result-section-title">🌐 HTTP Proxies</span>
-                                <span class="result-count" id="httpCount">0</span>
-                                <button class="copy-btn" data-target="httpList">📄 Copy</button>
-                                <button class="more-btn" data-target="httpList" data-type="http">More</button>
-                            </div>
-                            <textarea id="httpList" class="result-textarea" readonly placeholder="No HTTP proxies found..."></textarea>
-                        </div>
-                        <div class="result-section">
-                            <div class="result-section-header">
-                                <span class="result-section-title">✈️ MTProto Proxies</span>
-                                <span class="result-count" id="mtprotoCount">0</span>
-                                <button class="copy-btn" data-target="mtprotoList">📄 Copy</button>
-                                <button class="more-btn" data-target="mtprotoList" data-type="mtproto">More</button>
-                            </div>
-                            <textarea id="mtprotoList" class="result-textarea" readonly placeholder="No MTProto proxies found..."></textarea>
-                        </div>
-                    </div>
-                    <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
-                        <button id="refreshResultsBtn">🔄 Refresh</button>
-                        <button id="openResultsFolderBtn">📂 Open Folder</button>
-                    </div>
-                </div>
-
-                <!-- PINGER TAB -->
-                <div class="tab-content" id="tab-pinger">
-                    <h2>📡 Config Pinger</h2>
-                    <div class="pinger-controls">
-                        <button id="pingAllBtn" class="btn-start">▶ Ping All</button>
-                        <button id="deepScanBtn" style="background:#9e6b00; color:white; font-weight:bold;">🔥 Deep Scan</button>
-                        <button id="reviveDeadBtn" style="background:#1f6feb; color:white;">🔄 Revive</button>
-                        <button id="clearDeadBtn">🗑️ Clear Dead</button>
-                        <span id="pingerStatus" style="color:#8b949e; font-size:13px;">Ready</span>
-                    </div>
-
-                    <div class="pinger-stats">
-                        <div class="stat-card">
-                            <div class="stat-label">Total</div>
-                            <div class="stat-value" id="pingerTotal">0</div>
-                        </div>
-                        <div class="stat-card">
-                            <div class="stat-label">✅ Alive</div>
-                            <div class="stat-value" style="color:#3fb950;" id="pingerAlive">0</div>
-                        </div>
-                        <div class="stat-card">
-                            <div class="stat-label">❌ Dead</div>
-                            <div class="stat-value" style="color:#f85149;" id="pingerDead">0</div>
-                        </div>
-                    </div>
-
-                    <div class="pinger-section">
-                        <div class="pinger-section-header">
-                            <span class="pinger-section-title">✅ Alive Configs</span>
-                            <span class="pinger-count" id="aliveCount">0</span>
-                            <button class="copy-btn" data-target="aliveList">📄 Copy All</button>
-                        </div>
-                        <div id="aliveList" class="config-grid">
-                            <div class="config-item empty">No alive configs. Run ping first.</div>
-                        </div>
-                    </div>
-
-                    <div class="pinger-section dead-section" id="deadSection" style="display:none;">
-                        <div class="pinger-section-header">
-                            <span class="pinger-section-title">🗑️ Dead Configs</span>
-                            <span class="pinger-count" id="deadCount">0</span>
-                            <button id="retryDeadBtn" class="retry-btn">🔄 Retry</button>
-                        </div>
-                        <div id="deadList" class="config-grid dead-grid">
-                            <div class="config-item empty">No dead configs.</div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- OUTPUT TAB -->
-                <div class="tab-content" id="tab-output">
-                    <h2>📁 Output Settings</h2>
-                    <div class="output-settings">
-                        <div class="setting-row">
-                            <label>📁 Output Directory</label>
-                            <div class="input-group">
-                                <input type="text" id="outputDir" value="./proxy_output">
-                                <button id="browseBtn">Browse</button>
-                            </div>
-                        </div>
-                        <div class="setting-row">
-                            <label>📄 Output Formats</label>
-                            <div class="option-group">
-                                <label><input type="checkbox" id="txtOutput" checked> TXT</label>
-                                <label><input type="checkbox" id="csv"> CSV</label>
-                                <label><input type="checkbox" id="fullJson"> JSON</label>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-<!-- REPOSITORIES TAB -->
-<div class="tab-content" id="tab-repositories">
-    <h2>📂 Repository Manager</h2>
-    
-    <div class="sync-status-bar">
-        <span id="syncStatus">🔄 Last sync: Never</span>
-        <button id="syncRepoBtn" class="btn-start">🔄 Sync Now</button>
-    </div>
-
-    <div class="repo-add-form">
-        <div class="form-row">
-            <input type="text" id="repoNameInput" placeholder="Repository name..." class="repo-input">
-            <select id="repoTypeSelect" class="repo-select">
-                <option value="proxy_list">📋 Proxy List</option>
-                <option value="v2ray">🛸 V2Ray</option>
-                <option value="mtproto">✈️ MTProto</option>
-                <option value="gfwlist">🚫 GFW List</option>
-            </select>
+    <!-- Title bar -->
+    <header id="titleBar">
+        <div class="tb-left">
+            <span class="app-icon">🚀</span>
+            <span class="app-title">Vasler</span>
+            <span class="app-version">v2.0.0</span>
         </div>
-        <div class="form-row">
-            <textarea id="repoUrlsInput" rows="2" placeholder="Enter one URL per line..." class="repo-textarea"></textarea>
+        <div class="tb-right">
+            <button id="minimizeBtn" class="title-btn" title="Minimize" aria-label="Minimize">
+                <svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5 H10" stroke="currentColor" stroke-width="1.4"/></svg>
+            </button>
+            <button id="maximizeBtn" class="title-btn" title="Maximize" aria-label="Maximize">
+                <svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.7" y="0.7" width="8.6" height="8.6" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+            </button>
+            <button id="closeBtn" class="title-btn close" title="Close" aria-label="Close">
+                <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 1 L9 9 M9 1 L1 9" stroke="currentColor" stroke-width="1.4"/></svg>
+            </button>
         </div>
-        <button id="addRepoBtn" class="btn-start">➕ Add</button>
-    </div>
+    </header>
 
-    <div class="repo-list-container">
-        <div class="repo-list-header">
-            <h3>📚 Repositories</h3>
-            <div class="repo-actions">
-                <button id="enableAllBtn" class="action-btn">✅ Enable All</button>
-                <button id="disableAllBtn" class="action-btn">❌ Disable All</button>
-                <button id="deleteSelectedBtn" class="action-btn danger">🗑️ Delete</button>
-            </div>
-        </div>
-        <div id="repoList" class="repo-list">
-            <div class="repo-item" style="color:#8b949e;padding:12px;">Loading...</div>
-        </div>
-    </div>
-</div>
+    <div class="main-layout">
 
-                <!-- SETTINGS TAB -->
-                <div class="tab-content" id="tab-settings">
-                    <h2>⚙️ Settings</h2>
-                    
-                    <div class="settings-card">
-                        <div class="settings-card-header">
-                            <span class="settings-icon">🎨</span>
-                            <h3>Appearance</h3>
-                        </div>
-                        <div class="settings-card-body">
-                            <div class="setting-row">
-                                <label>🌙 Theme</label>
-                                <select id="themeSelect">
-                                    <option value="dark">Dark</option>
-                                    <option value="light">Light</option>
-                                </select>
-                            </div>
-                            <div class="setting-row">
-                                <label>🖥️ System Tray</label>
-                                <input type="checkbox" id="trayToggle" checked>
-                                <span class="hint">Show icon in system tray</span>
-                            </div>
-                        </div>
+        <!-- Sidebar (semantic tabs) -->
+        <nav class="sidebar" id="sidebar" role="tablist" aria-label="Sections">
+            <button type="button" class="sidebar-item active" role="tab" aria-selected="true" data-tab="collector"><span>📥</span><span class="lbl">Collector</span></button>
+            <button type="button" class="sidebar-item" role="tab" aria-selected="false" tabindex="-1" data-tab="results"><span>📋</span><span class="lbl">Results</span></button>
+            <button type="button" class="sidebar-item" role="tab" aria-selected="false" tabindex="-1" data-tab="pinger"><span>📡</span><span class="lbl">Pinger</span></button>
+            <button type="button" class="sidebar-item" role="tab" aria-selected="false" tabindex="-1" data-tab="output"><span>📁</span><span class="lbl">Output</span></button>
+            <button type="button" class="sidebar-item" role="tab" aria-selected="false" tabindex="-1" data-tab="repositories"><span>📂</span><span class="lbl">Repos</span></button>
+            <button type="button" class="sidebar-item" role="tab" aria-selected="false" tabindex="-1" data-tab="settings"><span>⚙️</span><span class="lbl">Settings</span></button>
+        </nav>
+
+        <!-- Content -->
+        <main class="content-area" id="contentArea">
+
+            <!-- COLLECTOR -->
+            <section role="tabpanel" class="tab-content active" id="tab-collector">
+                <h2>📥 Proxy Collector</h2>
+
+                <div class="status-panel">
+                    <div class="status-main">
+                        <span id="statusIcon">⏸️</span>
+                        <span id="statusMessage">Ready</span>
                     </div>
-
-                    <div class="settings-card">
-                        <div class="settings-card-header">
-                            <span class="settings-icon">🛠️</span>
-                            <h3>Xray Core</h3>
-                        </div>
-                        <div class="settings-card-body">
-                            <div class="setting-row">
-                                <label>Status</label>
-                                <span id="xrayStatus" style="color:#8b949e;">Not installed</span>
-                                <button id="downloadXrayBtn">⬇ Download</button>
-                                <button id="selectXrayBtn">📂 Select</button>
-                            </div>
-                            <div class="setting-row" id="xrayProgressRow" style="display:none;">
-                                <label>Progress</label>
-                                <div class="progress-bar" style="flex:1;">
-                                    <div id="xrayProgressFill" class="progress-fill" style="width:0%;"></div>
-                                </div>
-                                <span id="xrayProgressText" style="font-size:12px;">0%</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="settings-card">
-                        <div class="settings-card-header">
-                            <span class="settings-icon">📥</span>
-                            <h3>Collection</h3>
-                        </div>
-                        <div class="settings-card-body">
-                            <div class="setting-row">
-                                <label>✅ Verify Liveness</label>
-                                <input type="checkbox" id="verify" checked>
-                                <span class="hint">Check proxies before saving</span>
-                            </div>
-                            <div class="setting-row">
-                                <label>🚀 Speed Test</label>
-                                <input type="checkbox" id="speedTest" checked>
-                                <span class="hint">Show fastest proxies</span>
-                            </div>
-                            <div class="setting-row">
-                                <label>🗑️ Show Dead Configs</label>
-                                <input type="checkbox" id="showDeadConfigs">
-                                <span class="hint">Show dead configs in Pinger</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="settings-card">
-                        <div class="settings-card-header">
-                            <span class="settings-icon">📌</span>
-                            <h3>Updates</h3>
-                        </div>
-                        <div class="settings-card-body">
-                            <div class="setting-row">
-                                <label>Version</label>
-                                <span id="versionDisplay" style="color:#58a6ff;">v1.0.0</span>
-                                <button id="checkUpdateBtn" style="background:#1f6feb;">⬆ Check</button>
-                            </div>
-                            <div class="setting-row" id="updateInfoRow" style="display:none;">
-                                <label>Update</label>
-                                <span id="updateInfo" style="color:#8b949e;"></span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="settings-card">
-                        <div class="settings-card-header">
-                            <span class="settings-icon">🔄</span>
-                            <h3>Reset</h3>
-                        </div>
-                        <div class="settings-card-body">
-                            <div class="setting-row">
-                                <label>Reset Settings</label>
-                                <button id="resetBtn" class="btn-stop">Reset to Defaults</button>
-                                <span class="hint">⚠️ This will erase all your settings</span>
-                            </div>
-                        </div>
+                    <div class="status-details">
+                        <span id="statusRepo">📁 –</span>
+                        <span id="statusProxies">🌐 0</span>
+                        <span id="statusConfigs">📋 0</span>
+                        <span id="collectionStatus" class="muted">⏸️ Idle</span>
                     </div>
                 </div>
 
-            </div> <!-- content-area -->
+                <div class="card">
+                    <div class="setting-row">
+                        <label>🔌 Protocols</label>
+                        <div class="protocol-group" id="protocolsContainer">
+                            <label class="chip"><input type="checkbox" value="http" checked> HTTP</label>
+                            <label class="chip"><input type="checkbox" value="https"> HTTPS</label>
+                            <label class="chip"><input type="checkbox" value="socks4"> SOCKS4</label>
+                            <label class="chip"><input type="checkbox" value="socks5" checked> SOCKS5</label>
+                            <label class="chip"><input type="checkbox" value="mtproto"> MTProto</label>
+                            <label class="chip"><input type="checkbox" value="v2ray"> V2Ray</label>
+                        </div>
+                    </div>
+                    <div class="setting-row">
+                        <label>🔢 Ports</label>
+                        <input type="text" id="ports" placeholder="e.g. 80,8080,3128 — empty = all">
+                    </div>
+                    <div class="setting-row three-col">
+                        <label>🏓 Ping ×</label><input type="number" id="pingTimes" value="1" min="1" max="5">
+                        <label>⏱️ Timeout (s)</label><input type="number" id="timeout" value="10" min="3" max="60">
+                        <label>⏳ Max run (min)</label><input type="number" id="maxRunMinutes" value="30" min="1" max="1440">
+                    </div>
+                </div>
 
-            <!-- Log Panel -->
-            <div class="log-panel" id="logPanel">
-                <div class="log-header">
-                    <span>📋 Log</span>
-                    <div class="log-controls">
-                        <select id="logFilter" class="log-filter">
-                            <option value="all">All</option>
-                            <option value="info">📌 Info</option>
-                            <option value="success">✅ Success</option>
-                            <option value="warning">⚠️ Warning</option>
-                            <option value="error">❌ Error</option>
-                            <option value="debug">🔍 Debug</option>
+                <div class="progress-container">
+                    <div class="progress-bar"><div id="progressFill" class="progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div></div>
+                    <span id="progressText">0%</span>
+                    <span id="etaText" class="muted"></span>
+                </div>
+
+                <div class="action-row">
+                    <button id="startBtn" class="primary">▶ Start Collection</button>
+                    <button id="stopBtn" disabled>⏹ Stop</button>
+                    <button id="refreshBtn">🔄 Refresh</button>
+                </div>
+            </section>
+
+            <!-- RESULTS -->
+            <section role="tabpanel" class="tab-content" id="tab-results">
+                <h2>📋 Collection Results</h2>
+                <div class="results-summary muted" id="resultsSummary">Run a collection to see results…</div>
+
+                <div class="results-scroll-container">
+                    <div class="result-section" data-type="vless">
+                        <div class="rs-header">
+                            <span class="rs-title">⚡ VLess</span>
+                            <span class="result-count" id="vlessCount">0</span>
+                            <button class="test-btn" data-target="vlessList" title="Test first/selected config">🧪 Test</button>
+                            <button class="copy-btn" data-target="vlessList">📄 Copy</button>
+                            <button class="more-btn" data-type="vless" data-count-el="vlessCount" data-list="vlessList">More</button>
+                        </div>
+                        <textarea id="vlessList" class="result-textarea" readonly placeholder="No VLess configs found…"></textarea>
+                    </div>
+                    <div class="result-section" data-type="vmess">
+                        <div class="rs-header">
+                            <span class="rs-title">🔮 VMess</span>
+                            <span class="result-count" id="vmessCount">0</span>
+                            <button class="test-btn" data-target="vmessList">🧪 Test</button>
+                            <button class="copy-btn" data-target="vmessList">📄 Copy</button>
+                            <button class="more-btn" data-type="vmess" data-count-el="vmessCount" data-list="vmessList">More</button>
+                        </div>
+                        <textarea id="vmessList" class="result-textarea" readonly placeholder="No VMess configs found…"></textarea>
+                    </div>
+                    <div class="result-section" data-type="trojan">
+                        <div class="rs-header">
+                            <span class="rs-title">🛡️ Trojan</span>
+                            <span class="result-count" id="trojanCount">0</span>
+                            <button class="test-btn" data-target="trojanList">🧪 Test</button>
+                            <button class="copy-btn" data-target="trojanList">📄 Copy</button>
+                            <button class="more-btn" data-type="trojan" data-count-el="trojanCount" data-list="trojanList">More</button>
+                        </div>
+                        <textarea id="trojanList" class="result-textarea" readonly placeholder="No Trojan configs found…"></textarea>
+                    </div>
+                    <div class="result-section" data-type="shadowsocks">
+                        <div class="rs-header">
+                            <span class="rs-title">🌊 Shadowsocks</span>
+                            <span class="result-count" id="ssCount">0</span>
+                            <button class="test-btn" data-target="ssList">🧪 Test</button>
+                            <button class="copy-btn" data-target="ssList">📄 Copy</button>
+                            <button class="more-btn" data-type="shadowsocks" data-count-el="ssCount" data-list="ssList">More</button>
+                        </div>
+                        <textarea id="ssList" class="result-textarea" readonly placeholder="No Shadowsocks configs found…"></textarea>
+                    </div>
+                    <div class="result-section" data-type="http">
+                        <div class="rs-header">
+                            <span class="rs-title">🌐 HTTP Proxies</span>
+                            <span class="result-count" id="httpCount">0</span>
+                            <button class="copy-btn" data-target="httpList">📄 Copy</button>
+                            <button class="more-btn" data-type="http" data-count-el="httpCount" data-list="httpList">More</button>
+                        </div>
+                        <textarea id="httpList" class="result-textarea" readonly placeholder="No HTTP proxies found…"></textarea>
+                    </div>
+                    <div class="result-section" data-type="mtproto">
+                        <div class="rs-header">
+                            <span class="rs-title">✈️ MTProto</span>
+                            <span class="result-count" id="mtprotoCount">0</span>
+                            <button class="copy-btn" data-target="mtprotoList">📄 Copy</button>
+                            <button class="more-btn" data-type="mtproto" data-count-el="mtprotoCount" data-list="mtprotoList">More</button>
+                        </div>
+                        <textarea id="mtprotoList" class="result-textarea" readonly placeholder="No MTProto proxies found…"></textarea>
+                    </div>
+                </div>
+                <div class="action-row">
+                    <button id="refreshResultsBtn">🔄 Refresh</button>
+                    <button id="openResultsFolderBtn">📂 Open Folder</button>
+                </div>
+            </section>
+
+            <!-- PINGER -->
+            <section role="tabpanel" class="tab-content" id="tab-pinger">
+                <h2>📡 Config Pinger</h2>
+                <div class="pinger-controls">
+                    <button id="pingAllBtn" class="primary">▶ Ping All</button>
+                    <button id="deepScanBtn" class="warn-btn">🔥 Deep Scan</button>
+                    <select id="tagFilter" title="Filter by smart tag"><option value="">🏷 All tags</option></select>
+                    <button id="reviveDeadBtn">🔄 Revive Dead</button>
+                    <button id="clearDeadBtn">🗑 Clear Dead</button>
+                    <span id="pingerStatus" class="muted">Ready</span>
+                </div>
+
+                <div class="stat-grid">
+                    <div class="stat-card"><div class="stat-label">Total</div><div class="stat-value" id="pingerTotal">0</div></div>
+                    <div class="stat-card"><div class="stat-label">✅ Alive</div><div class="stat-value ok" id="pingerAlive">0</div></div>
+                    <div class="stat-card"><div class="stat-label">❌ Dead</div><div class="stat-value bad" id="pingerDead">0</div></div>
+                </div>
+
+                <div class="pinger-section">
+                    <div class="ps-header">
+                        <span class="ps-title">✅ Alive</span>
+                        <span class="result-count" id="aliveCount">0</span>
+                        <button id="copyAliveBtn" title="Copy all alive configs">📄 Copy All</button>
+                    </div>
+                    <div id="aliveVirtual" class="virtual-list" tabindex="0" role="listbox" aria-label="Alive configs">
+                        <div class="vl-spacer"></div><div class="vl-canvas"></div>
+                    </div>
+                </div>
+
+                <div class="pinger-section dead" id="deadSection" style="display:none;" aria-hidden="true">
+                    <div class="ps-header">
+                        <span class="ps-title">🗑 Dead</span>
+                        <span class="result-count" id="deadCount">0</span>
+                        <button id="retryDeadBtn">🔄 Retry</button>
+                    </div>
+                    <div id="deadVirtual" class="virtual-list" tabindex="0" role="listbox" aria-label="Dead configs">
+                        <div class="vl-spacer"></div><div class="vl-canvas"></div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- OUTPUT -->
+            <section role="tabpanel" class="tab-content" id="tab-output">
+                <h2>📁 Output Settings</h2>
+                <div class="card">
+                    <div class="setting-row">
+                        <label>📁 Directory</label>
+                        <div class="input-group">
+                            <input type="text" id="outputDir" placeholder="./proxy_output">
+                            <button id="browseBtn">Browse</button>
+                        </div>
+                    </div>
+                    <div class="setting-row">
+                        <label>📄 Formats</label>
+                        <div class="protocol-group">
+                            <label class="chip"><input type="checkbox" id="txtOutput" checked> TXT</label>
+                            <label class="chip"><input type="checkbox" id="csv"> CSV</label>
+                            <label class="chip"><input type="checkbox" id="fullJson"> JSON</label>
+                        </div>
+                    </div>
+                    <div class="setting-row three-col">
+                        <label>📦 Max total</label><input type="number" id="maxTotalConfigs" min="1000" step="1000">
+                        <label>📦 Max / source</label><input type="number" id="maxConfigsPerSource" min="500" step="500">
+                        <label>⏳ Max minutes</label><input type="number" id="maxRunMinutesOut" min="1" max="1440">
+                    </div>
+                </div>
+            </section>
+
+            <!-- REPOSITORIES -->
+            <section role="tabpanel" class="tab-content" id="tab-repositories">
+                <h2>📂 Repository Manager</h2>
+                <div class="sync-bar">
+                    <span id="syncStatus" class="muted">Last sync: never</span>
+                    <label class="chip inline"><input type="checkbox" id="autoSyncToggle"> 🔁 Auto-sync (5 min)</label>
+                    <button id="syncRepoBtn" class="primary">🔄 Sync Now</button>
+                </div>
+
+                <!-- Multi-select type filter -->
+                <div class="repo-filters" role="group" aria-label="Filter repositories by type">
+                    <span class="muted" style="font-size:12px;">🔎 Type:</span>
+                    <button type="button" class="chip filter-chip active" data-ftype="">All</button>
+                    <button type="button" class="chip filter-chip" data-ftype="proxy_list">📋 Proxy lists</button>
+                    <button type="button" class="chip filter-chip" data-ftype="v2ray">🛸 V2Ray</button>
+                    <button type="button" class="chip filter-chip" data-ftype="mtproto">✈️ MTProto</button>
+                    <button type="button" class="chip filter-chip" data-ftype="telegram">📡 Telegram</button>
+                    <button type="button" class="chip filter-chip" data-ftype="gfwlist">🚫 GFW</button>
+                    <span id="repoFilterCount" class="hint"></span>
+                </div>
+
+                <div class="card repo-add-form">
+                    <div class="setting-row">
+                        <label>Name</label>
+                        <input type="text" id="repoNameInput" placeholder="my-repo">
+                        <label>Type</label>
+                        <select id="repoTypeSelect">
+                            <option value="proxy_list">📋 Proxy list</option>
+                            <option value="v2ray">🛸 V2Ray</option>
+                            <option value="mtproto">✈️ MTProto</option>
+                            <option value="telegram">📡 Telegram channels</option>
+                            <option value="gfwlist">🚫 GFW List</option>
                         </select>
-                        <button id="clearLogBtn">🗑️ Clear</button>
-                        <button id="copyLogBtn">📄 Copy</button>
-                        <button id="toggleLogBtn">▲</button>
+                    </div>
+                    <div class="setting-row">
+                        <label>Items</label>
+                        <textarea id="repoUrlsInput" rows="3" placeholder="URL per line — or Telegram channel names for 📡 type (e.g. mtproxy)"></textarea>
+                        <button id="addRepoBtn" class="primary">➕ Add</button>
+                        <span id="repoStatusLine" class="hint" aria-live="polite"></span>
                     </div>
                 </div>
-                <div id="logContainer">
-                    <pre id="logContent"></pre>
+
+                <div class="repo-list-container">
+                    <div class="repo-actions">
+                        <h3>📚 Repositories</h3>
+                        <button id="enableAllBtn">✅ Enable all</button>
+                        <button id="disableAllBtn">⛔ Disable all</button>
+                        <button id="deleteSelectedBtn" class="danger">🗑 Delete selected</button>
+                    </div>
+                    <div id="repoList" class="repo-list"></div>
+                </div>
+            </section>
+
+            <!-- SETTINGS -->
+            <section role="tabpanel" class="tab-content" id="tab-settings">
+                <h2>⚙️ Settings</h2>
+
+                <div class="card settings-card">
+                    <h3>🎨 Appearance &amp; System</h3>
+                    <div class="setting-row">
+                        <label>🌙 Theme</label>
+                        <select id="themeSelect"><option value="dark">Dark</option><option value="light">Light</option></select>
+                        <label>🖥 Tray icon</label>
+                        <input type="checkbox" id="trayToggle" checked>
+                        <label>☠ Show dead</label>
+                        <input type="checkbox" id="showDeadConfigs">
+                    </div>
+                </div>
+
+                <div class="card settings-card">
+                    <h3>🛠 Xray Core</h3>
+                    <div class="setting-row">
+                        <label>Status</label><span id="xrayStatus" class="muted">Checking…</span>
+                        <label>Version</label><span id="xrayVersionInfo" class="accent">–</span>
+                    </div>
+                    <div class="setting-row">
+                        <label>Path</label><span id="xrayPathDisplay" class="hint path-display">–</span>
+                    </div>
+                    <div class="setting-row wrap">
+                        <button id="downloadXrayBtn">⬇ Download / Update</button>
+                        <button id="selectXrayBtn">📂 Change Path</button>
+                        <button id="validateXrayBtn">🔍 Validate</button>
+                        <button id="resetXrayBtn" title="Forget saved path; use auto-downloaded binary if present">♻ Reset to bundled</button>
+                    </div>
+                    <div class="setting-row" id="xrayProgressRow" style="display:none;">
+                        <div class="progress-bar grow"><div id="xrayProgressFill" class="progress-fill"></div></div>
+                        <span id="xrayProgressText">0%</span>
+                    </div>
+                </div>
+
+                <div class="card settings-card">
+                    <h3>📥 Collection behaviour</h3>
+                    <div class="setting-row wrap">
+                        <label class="chip"><input type="checkbox" id="verify" checked> ✅ Verify liveness</label>
+                        <label class="chip"><input type="checkbox" id="speedTest" checked> 🚀 Speed test</label>
+                        <label class="chip"><input type="checkbox" id="xrayDeepPing" checked> 🧪 Deep ping (TCP + xray)</label>
+                    </div>
+                </div>
+
+                <div class="card settings-card">
+                    <h3>📌 Updates</h3>
+                    <div class="setting-row">
+                        <label>Version</label><span id="versionDisplay" class="accent">v2.0.0</span>
+                        <button id="checkUpdateBtn">⬆ Check</button>
+                        <span id="updateInfo" class="hint"></span>
+                    </div>
+                    <div class="setting-row">
+                        <label>Reset</label>
+                        <button id="resetBtn" class="danger">Reset to defaults</button>
+                    </div>
+                </div>
+            </section>
+        </main>
+
+        <!-- Log panel (starts expanded; header is clickable) -->
+        <div class="log-panel" id="logPanel">
+            <div class="log-header" title="Click to collapse/expand">
+              <span>📋 Log</span>
+                <div class="log-controls">
+                    <select id="logFilter">
+                        <option value="all">All</option><option value="info">Info</option>
+                        <option value="success">Success</option><option value="warning">Warn</option>
+                        <option value="error">Error</option><option value="debug">Debug</option>
+                    </select>
+                    <button id="clearLogBtn">🗑</button>
+                    <button id="copyLogBtn">📄</button>
+                    <button id="toggleLogBtn">▲</button>
                 </div>
             </div>
+            <pre id="logContent" role="log" aria-live="polite" aria-relevant="additions text"></pre>
+        </div>
+    </div>
 
-        </div> <!-- main-layout -->
-    </div> <!-- app -->
-    <script src="./app.js"></script>
+    <div id="toasts" aria-live="polite" aria-label="Notifications"></div>
+</div>
+<script src="./app.js"></script>
 </body>
 </html>

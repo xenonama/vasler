@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0",
-  "changelog": "- Added System Tray support\n- Added Check Update feature\n- Fixed repository sync bugs",
+  "version": "2.0.0",
+  "changelog": "- Secure sandboxed renderer (contextIsolation + preload bridge)\n- Xray PathManager: validate, arch/version check, auto-failover, bundled fallback\n- Real TCP connection tests + single-config test button\n- Telegram collector via multi-mirror chain (live/reader/wayback/proxy views)\n- Smart tagging, content deduplication, virtual scrolling\n- Limits & time-range, per-repo enable/disable honoured\n- CSV/JSON exports, responsive dark/light UI, dozens of fixes",
   "downloadUrl": "https://github.com/xenonama/vasler/releases/latest"
 }

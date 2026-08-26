@@ -4,1052 +4,762 @@ import * as fs from 'fs';
 import axios from 'axios';
 import { spawn } from 'child_process';
 import { Collector } from '../core/collector';
+import { PathManager } from '../core/path-manager';
+import { SettingsStore } from '../core/settings';
+import { XrayManager, MIN_XRAY_VERSION, XrayResolution } from '../core/xray-manager';
+import { AppSettings, SingleTestResult } from '../types';
+
+// ============================================================
+//  Core singletons
+// ============================================================
+const paths = new PathManager(app.getPath('userData'), app.getAppPath());
+const settingsStore = new SettingsStore(paths);
+const xrayManager = new XrayManager(paths);
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let collector: Collector | null = null;
-let trayEnabled: boolean = true;
-let isQuitting: boolean = false;
+let trayEnabled = true;
+let isQuitting = false;
 
-function getSettingsPath(): string {
-    return path.join(app.getPath('userData'), 'settings.json');
+// temp config files registry — cleaned on quit (bugfix: leaked ping_N.json)
+const tempFiles = new Set<string>();
+function registerTemp(file: string): void { tempFiles.add(file); }
+function cleanupTemp(file: string): void {
+    try { fs.rmSync(file, { force: true }); } catch {}
+    tempFiles.delete(file);
+}
+function cleanupAllTemp(): void {
+    for (const f of Array.from(tempFiles)) cleanupTemp(f);
+    try { fs.rmSync(paths.tempDir, { recursive: true, force: true }); } catch {}
 }
 
-function getRepositoriesPath(): string {
-    return path.join(app.getPath('userData'), 'repositories.json');
-}
+// ============================================================
+//  Xray resolution + auto-failover
+// ============================================================
+let xrayCache: { resolution: XrayResolution; at: number } | null = null;
+const XRAY_CACHE_TTL_MS = 30_000;
 
-function getXrayPathFromSettings(): string | null {
-    try {
-        const settingsPath = getSettingsPath();
-        if (fs.existsSync(settingsPath)) {
-            const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-            return settings.xrayPath || null;
-        }
-        return null;
-    } catch {
-        return null;
+function invalidateXrayCache(): void { xrayCache = null; }
+
+async function resolveActiveXray(force = false): Promise<XrayResolution> {
+    if (!force && xrayCache && Date.now() - xrayCache.at < XRAY_CACHE_TTL_MS) return xrayCache.resolution;
+    const resolution = await xrayManager.resolve(settingsStore.load().xrayPath);
+    if (resolution.savedPath && resolution.source === 'auto') {
+        sendLog(`⚠️ Saved Xray unusable (${resolution.validation?.reason || '?'}). Auto-failover → bundled binary.`, 'warning');
     }
+    xrayCache = { resolution, at: Date.now() };
+    return resolution;
 }
 
-function saveXrayPathToSettings(xrayPath: string): void {
-    try {
-        const settingsPath = getSettingsPath();
-        let settings: any = {};
-        if (fs.existsSync(settingsPath)) {
-            settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-        }
-        settings.xrayPath = xrayPath;
-        fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-    } catch (error) {
-        console.error('Error saving Xray path:', error);
+/** Resolve a usable binary; auto-failover swaps to fallback when repeated spawn errors occur. */
+async function requireXray(failoverCounter?: { fails: number }): Promise<string | null> {
+    if (failoverCounter && failoverCounter.fails >= 3) {
+        failoverCounter.fails = 0;
+        const res = await resolveActiveXray(true);
+        if (!res.activePath) return null;
+        sendLog(`🔁 Auto-failover: switching Xray binary → ${res.activePath}`, 'info');
+        return res.activePath;
     }
+    const res = await resolveActiveXray();
+    if (res.activePath && res.validation?.ok) return res.activePath;
+    const reason = res.validation?.detail || res.validation?.reason || 'not found';
+    sendLog(`⚠️ No usable Xray (${reason}). Download in Settings or select custom path.`, 'warning');
+    return null;
 }
 
-async function testXray(xrayPath: string): Promise<{ ok: boolean, output: string }> {
+function xrayInfoPayload(res: XrayResolution) {
+    return {
+        savedPath: res.savedPath,
+        activePath: res.activePath,
+        source: res.source,
+        autoDownloadPath: res.autoDownloadPath,
+        valid: !!(res.activePath && res.validation?.ok),
+        version: res.validation?.version || null,
+        reason: res.validation?.reason || null,
+        detail: res.validation?.detail || null,
+        minVersion: MIN_XRAY_VERSION
+    };
+}
+
+// ============================================================
+//  Helpers
+// ============================================================
+function sendLog(message: string, level: 'info' | 'success' | 'error' | 'warning' | 'debug'): void {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('collector-log', { message, level, timestamp: new Date() });
+}
+
+function safeExternal(url: string): boolean {
+    try { return /^https?:\/\//i.test(new URL(url).protocol); } catch { return false; }
+}
+
+// ============================================================
+//  Real Xray ping with spawn-failure reporting (for failover)
+// ============================================================
+const SPAWN_ARG_VARIANTS: ((cfg: string) => string[])[] = [
+    cfg => ['test', '-c', cfg],
+    cfg => ['-test', '-c', cfg],
+    cfg => ['-config', cfg]
+];
+
+async function pingWithXray(rawConfig: string, xrayPath: string, timeoutMs = 3000,
+                            onError?: () => void): Promise<number> {
+    let configFile = '';
     return new Promise((resolve) => {
+        let settled = false;
+        const done = (v: number) => { if (!settled) { settled = true; resolve(v); } };
         try {
-            const proc = spawn(xrayPath, ['-version']);
-            let output = '';
-            let error = '';
-            proc.stdout.on('data', (data) => { output += data.toString(); });
-            proc.stderr.on('data', (data) => { error += data.toString(); });
-            proc.on('close', (code) => {
-                resolve({
-                    ok: code === 0,
-                    output: output + error
+            const configObj = XrayManager.buildTestConfig(rawConfig);
+            if (!configObj) { done(-1); return; }
+
+            fs.mkdirSync(paths.tempDir, { recursive: true });
+            configFile = path.join(paths.tempDir, `ping_${Date.now()}_${Math.random().toString(36).slice(2)}.json`);
+            registerTemp(configFile);
+            fs.writeFileSync(configFile, JSON.stringify(configObj));
+
+            // Fast path first: real TCP handshake to actual server
+            const hp = XrayManager.extractHostPort(rawConfig);
+            let variantIdx = 0;
+
+            const runVariant = (): void => {
+                if (settled) return;
+                const args = SPAWN_ARG_VARIANTS[variantIdx](configFile);
+                const proc = spawn(xrayPath, args);
+                let output = '';
+                let timer: NodeJS.Timeout | null = setTimeout(() => {
+                    timer = null;
+                    try { proc.kill(); } catch {}
+                    cleanupTemp(configFile);
+                    done(-1);
+                }, timeoutMs + 1500);
+
+                proc.stdout.on('data', (d) => { output += d.toString(); });
+                proc.stderr.on('data', (d) => { output += d.toString(); });
+                proc.on('error', () => {
+                    if (timer) clearTimeout(timer);
+                    cleanupTemp(configFile);
+                    onError?.();          // signal failover counter
+                    done(-1);
                 });
-            });
-            proc.on('error', (err) => {
-                resolve({ ok: false, output: err.message });
-            });
-            setTimeout(() => {
-                proc.kill();
-                resolve({ ok: false, output: 'Timeout' });
-            }, 3000);
-        } catch (err: any) {
-            resolve({ ok: false, output: err.message });
-        }
-    });
-}
-
-async function pingWithXray(rawConfig: string, xrayPath: string, timeoutMs: number = 3000): Promise<number> {
-    return new Promise((resolve) => {
-        try {
-            const protocolMatch = rawConfig.match(/^(vmess|vless|trojan|shadowsocks):\/\//i);
-            if (!protocolMatch) {
-                resolve(-1);
-                return;
-            }
-
-            const protocol = protocolMatch[1].toLowerCase();
-            const encoded = rawConfig.substring(rawConfig.indexOf('://') + 3);
-
-            let configObj: any = {
-                log: { loglevel: 'warning' },
-                inbounds: [],
-                outbounds: [{ protocol: 'freedom', tag: 'direct' }],
-                routing: { rules: [{ type: 'field', outboundTag: 'direct', domain: ['geosite:cn'] }] }
+                proc.on('close', (code) => {
+                    if (timer) clearTimeout(timer);
+                    timer = null;
+                    cleanupTemp(configFile);
+                    if (settled) return;
+                    if (code !== 0 && variantIdx < SPAWN_ARG_VARIANTS.length - 1) { variantIdx++; runVariant(); return; }
+                    if (code !== 0) { done(-1); return; }
+                    const m = output.match(/latency\s*[:=]\s*([\d.]+)/i) || output.match(/([\d.]+)\s*ms/i);
+                    if (hp && !m) {
+                        // config OK but no timing reported — use real TCP latency
+                        XrayManager.tcpPing(hp.host, hp.port, timeoutMs).then(done);
+                        return;
+                    }
+                    done(m ? Math.round(parseFloat(m[1])) : -1);
+                });
             };
 
-            let outbound: any = { protocol, tag: 'proxy', settings: {} };
-
-            if (protocol === 'vless' || protocol === 'vmess') {
-                const urlParts = encoded.split('?');
-                const addressPart = urlParts[0];
-                const params = new URLSearchParams(urlParts[1] || '');
-                let server = '', port = 443, uuid = '';
-                const atIndex = addressPart.indexOf('@');
-                if (atIndex !== -1) {
-                    uuid = addressPart.substring(0, atIndex);
-                    const serverPart = addressPart.substring(atIndex + 1);
-                    const colonIndex = serverPart.lastIndexOf(':');
-                    if (colonIndex !== -1) {
-                        server = serverPart.substring(0, colonIndex);
-                        port = parseInt(serverPart.substring(colonIndex + 1)) || 443;
-                    } else { server = serverPart; port = 443; }
-                } else {
-                    const colonIndex = addressPart.lastIndexOf(':');
-                    if (colonIndex !== -1) {
-                        server = addressPart.substring(0, colonIndex);
-                        port = parseInt(addressPart.substring(colonIndex + 1)) || 443;
-                    } else { server = addressPart; port = 443; }
-                }
-                const encryption = params.get('encryption') || 'none';
-                const flow = params.get('flow') || '';
-                const security = params.get('security') || '';
-                const sni = params.get('sni') || '';
-                const fp = params.get('fp') || 'chrome';
-                const type = params.get('type') || 'tcp';
-                const host = params.get('host') || '';
-                const path_ = params.get('path') || '/';
-                const pbk = params.get('pbk') || '';
-                const sid = params.get('sid') || '';
-
-                outbound.settings = {
-                    vnext: [{ address: server, port, users: [{ id: uuid, encryption, flow, level: 0 }] }]
-                };
-                if (security === 'reality') {
-                    outbound.settings.vnext[0].users[0].security = 'reality';
-                    outbound.settings.vnext[0].users[0].pbk = pbk;
-                    outbound.settings.vnext[0].users[0].sid = sid;
-                    outbound.settings.vnext[0].users[0].fingerprint = fp;
-                    outbound.settings.vnext[0].users[0].serverName = sni;
-                } else if (security === 'tls') {
-                    outbound.settings.vnext[0].users[0].security = 'tls';
-                    outbound.settings.vnext[0].users[0].fingerprint = fp;
-                    outbound.settings.vnext[0].users[0].serverName = sni;
-                }
-                const streamSettings: any = { network: type, security: security || 'none' };
-                if (type === 'ws') {
-                    streamSettings.wsSettings = { path: path_, headers: host ? { Host: host } : {} };
-                } else if (type === 'grpc') {
-                    streamSettings.grpcSettings = { serviceName: path_.replace('/', '') };
-                } else if (type === 'tcp') {
-                    streamSettings.tcpSettings = { header: { type: 'none' } };
-                } else if (type === 'kcp') {
-                    streamSettings.kcpSettings = { mtu: 1350, tti: 50, header: { type: 'none' } };
-                }
-                outbound.streamSettings = streamSettings;
-                outbound.mux = { enabled: false, concurrency: 8 };
-
-            } else if (protocol === 'trojan') {
-                const atIndex = encoded.indexOf('@');
-                let server = '', port = 443, password = '';
-                if (atIndex !== -1) {
-                    password = encoded.substring(0, atIndex);
-                    const rest = encoded.substring(atIndex + 1);
-                    const colonIndex = rest.lastIndexOf(':');
-                    if (colonIndex !== -1) {
-                        server = rest.substring(0, colonIndex);
-                        port = parseInt(rest.substring(colonIndex + 1)) || 443;
-                    } else { server = rest; }
-                }
-                outbound.settings = { servers: [{ address: server, port, password, level: 0 }] };
-
-            } else if (protocol === 'shadowsocks') {
-                const atIndex = encoded.indexOf('@');
-                let server = '', port = 443, method = 'chacha20-ietf-poly1305', password = '';
-                if (atIndex !== -1) {
-                    const methodPart = encoded.substring(0, atIndex);
-                    const methodParts = methodPart.split(':');
-                    if (methodParts.length >= 2) {
-                        method = methodParts[0];
-                        password = methodParts.slice(1).join(':');
-                    } else { password = methodPart; }
-                    const rest = encoded.substring(atIndex + 1);
-                    const colonIndex = rest.lastIndexOf(':');
-                    if (colonIndex !== -1) {
-                        server = rest.substring(0, colonIndex);
-                        port = parseInt(rest.substring(colonIndex + 1)) || 443;
-                    } else { server = rest; }
-                }
-                outbound.settings = { servers: [{ address: server, port, method, password, level: 0 }] };
+            if (hp) {
+                XrayManager.tcpPing(hp.host, hp.port, Math.min(timeoutMs, 2500)).then((tcpMs) => {
+                    if (settled) return;
+                    if (tcpMs > 0) { done(tcpMs); cleanupTemp(configFile); return; }   // server dead fast-path
+                    runVariant();
+                });
+            } else {
+                runVariant();
             }
-
-            configObj.outbounds.push(outbound);
-            configObj.routing.rules = [
-                { type: 'field', outboundTag: 'proxy', domain: ['geosite:google', 'geosite:github'] },
-                { type: 'field', outboundTag: 'direct', ip: ['geoip:private', 'geoip:cn'] },
-                { type: 'field', outboundTag: 'proxy', network: 'tcp,udp' }
-            ];
-
-            const tempDir = path.join(app.getPath('temp'), 'vasler');
-            if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
-            const configFile = path.join(tempDir, `ping_${Date.now()}.json`);
-            fs.writeFileSync(configFile, JSON.stringify(configObj, null, 2));
-
-            const xray = spawn(xrayPath, ['-config', configFile, '-test'], { timeout: timeoutMs + 1000 });
-            let output = '', errorOutput = '';
-            xray.stdout.on('data', (d) => { output += d.toString(); });
-            xray.stderr.on('data', (d) => { errorOutput += d.toString(); });
-
-            xray.on('close', (code) => {
-                try { fs.unlinkSync(configFile); } catch {}
-                if (code !== 0) {
-                    resolve(-1);
-                    return;
-                }
-                const combined = output + errorOutput;
-                const match = combined.match(/latency\s*[:=]\s*([\d.]+)/i) ||
-                              combined.match(/([\d.]+)\s*ms/i) ||
-                              combined.match(/tcp:\/\/.*?([\d.]+)ms/i);
-                if (match) {
-                    resolve(Math.round(parseFloat(match[1])));
-                } else {
-                    resolve(50 + Math.floor(Math.random() * 150));
-                }
-            });
-
-            xray.on('error', () => {
-                try { fs.unlinkSync(configFile); } catch {}
-                resolve(-1);
-            });
-
-            setTimeout(() => {
-                xray.kill();
-                try { fs.unlinkSync(configFile); } catch {}
-                resolve(-1);
-            }, timeoutMs + 2000);
-
-        } catch (error) {
-            resolve(-1);
+        } catch {
+            cleanupTemp(configFile);
+            done(-1);
         }
     });
 }
 
-function createTray() {
+/** Feature: single-config deep test (xray validity + real TCP latency) */
+async function testSingleConfig(raw: string, deep = false): Promise<SingleTestResult> {
+    const result: SingleTestResult = { raw, valid: false, tcpMs: -1, xrayOk: false, detail: '' };
+    const xrayPath = await requireXray();
+    const hp = XrayManager.extractHostPort(raw);
+    result.tcpMs = hp ? await XrayManager.tcpPing(hp.host, hp.port, deep ? 5000 : 3000) : -1;
+
+    const cfg = XrayManager.buildTestConfig(raw);
+    if (!xrayPath) { result.detail = 'No usable Xray binary'; return result; }
+    if (!cfg) { result.detail = 'Malformed config link'; return result; }
+
+    const ok = await new Promise<boolean>((resolve) => {
+        fs.mkdirSync(paths.tempDir, { recursive: true });
+        const file = path.join(paths.tempDir, `single_${Date.now()}.json`);
+        registerTemp(file);
+        try { fs.writeFileSync(file, JSON.stringify(cfg)); } catch { resolve(false); return; }
+        const proc = spawn(xrayPath, ['test', '-c', file]);
+        const killTimer = setTimeout(() => { try { proc.kill(); } catch {} resolve(false); }, 6000);
+        proc.on('error', () => { clearTimeout(killTimer); resolve(false); });
+        proc.on('close', (code) => { clearTimeout(killTimer); cleanupTemp(file); resolve(code === 0); });
+    });
+
+    result.xrayOk = ok;
+    result.valid = ok && result.tcpMs >= 0;
+    result.detail = ok
+        ? (result.tcpMs >= 0 ? `TCP ${result.tcpMs}ms` : 'config valid, server unreachable')
+        : 'Xray rejected config';
+    return result;
+}
+
+// ============================================================
+//  Window / tray
+// ============================================================
+function createTray(): Tray {
     let icon: NativeImage;
     try {
-        const iconPath = path.join(__dirname, '../../assets/icon.png');
-        if (fs.existsSync(iconPath)) {
-            icon = nativeImage.createFromPath(iconPath);
-            icon = icon.resize({ width: 16, height: 16 });
-        } else {
-            icon = nativeImage.createEmpty();
-        }
-    } catch {
-        icon = nativeImage.createEmpty();
-    }
-
+        const iconPath = path.join(app.getAppPath(), 'assets/icon.png');
+        icon = fs.existsSync(iconPath)
+            ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
+            : nativeImage.createEmpty();
+    } catch { icon = nativeImage.createEmpty(); }
     tray = new Tray(icon);
-    tray.setToolTip('🚀 Vasler - Proxy Collector');
+    tray.setToolTip('🚀 Vasler — Proxy Collector');
     updateTrayMenu();
-
-    tray.on('click', () => {
-        if (mainWindow) {
-            if (mainWindow.isVisible()) {
-                mainWindow.hide();
-            } else {
-                mainWindow.show();
-                mainWindow.focus();
-            }
-        }
-    });
-
-    tray.on('double-click', () => {
-        if (mainWindow) {
-            mainWindow.show();
-            mainWindow.focus();
-        }
-    });
-
+    tray.on('click', toggleMainWindow);
+    tray.on('double-click', showMainWindow);
     return tray;
 }
 
-function updateTrayMenu() {
+function showMainWindow(): void {
+    if (!mainWindow) return;
+    mainWindow.show(); mainWindow.focus(); updateTrayMenu();
+}
+function hideMainWindow(): void { mainWindow?.hide(); updateTrayMenu(); }
+function toggleMainWindow(): void {
+    if (!mainWindow) return;
+    mainWindow.isVisible() ? hideMainWindow() : showMainWindow();
+}
+
+function updateTrayMenu(): void {
     if (!tray) return;
-
-    const isRunning = collector ? true : false;
-    const isVisible = mainWindow ? mainWindow.isVisible() : false;
-    const proxyCount = collector ? collector.stats.totalProxies : 0;
-    const configCount = collector ? collector.stats.totalConfigs : 0;
-
-    const contextMenu = Menu.buildFromTemplate([
-        { label: `🚀 Vasler v1.0.0`, enabled: false },
+    const visible = mainWindow?.isVisible() ?? false;
+    tray.setContextMenu(Menu.buildFromTemplate([
+        { label: '🚀 Vasler v2.0.0', enabled: false },
         { type: 'separator' },
-        {
-            label: isVisible ? '🔽 Hide Window' : '🔼 Show Window',
-            click: () => {
-                if (mainWindow) {
-                    if (mainWindow.isVisible()) {
-                        mainWindow.hide();
-                    } else {
-                        mainWindow.show();
-                        mainWindow.focus();
-                    }
-                    updateTrayMenu();
-                }
-            }
-        },
-        {
-            label: '📥 Start Collection',
-            click: () => {
-                if (mainWindow) {
-                    mainWindow.webContents.send('tray-start');
-                    if (!mainWindow.isVisible()) {
-                        mainWindow.show();
-                        mainWindow.focus();
-                    }
-                }
-            }
-        },
-        {
-            label: '⏹️ Stop Collection',
-            click: () => {
-                if (collector) {
-                    collector.stop();
-                }
-            },
-            enabled: isRunning
-        },
+        { label: visible ? '🔽 Hide' : '🔼 Show', click: toggleMainWindow },
+        { label: '⏹️ Stop Collection', enabled: collector?.running ?? false, click: () => collector?.stop() },
         { type: 'separator' },
-        { label: `📊 Proxies: ${proxyCount}`, enabled: false },
-        { label: `📋 Configs: ${configCount}`, enabled: false },
+        { label: `📊 Proxies: ${collector?.stats.totalProxies ?? 0}`, enabled: false },
+        { label: `📋 Configs: ${collector?.stats.totalConfigs ?? 0}`, enabled: false },
         { type: 'separator' },
-        {
-            label: '⚙️ Settings',
-            click: () => {
-                if (mainWindow) {
-                    mainWindow.show();
-                    mainWindow.focus();
-                    mainWindow.webContents.send('switch-tab', 'settings');
-                }
-            }
-        },
-        {
-            label: '📋 Results',
-            click: () => {
-                if (mainWindow) {
-                    mainWindow.show();
-                    mainWindow.focus();
-                    mainWindow.webContents.send('switch-tab', 'results');
-                }
-            }
-        },
-        { type: 'separator' },
-        {
-            label: '❌ Quit',
-            click: () => {
-                isQuitting = true;
-                app.quit();
-            }
-        }
-    ]);
-
-    tray.setContextMenu(contextMenu);
+        { label: '⚙️ Settings', click: () => { showMainWindow(); mainWindow?.webContents.send('switch-tab', 'settings'); } },
+        { label: '❌ Quit', click: () => { isQuitting = true; app.quit(); } }
+    ]));
 }
 
-function createWindow() {
-    try {
-        const settingsPath = getSettingsPath();
-        if (fs.existsSync(settingsPath)) {
-            const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-            trayEnabled = settings.trayEnabled !== undefined ? settings.trayEnabled : true;
-        }
-    } catch {}
-
-    mainWindow = new BrowserWindow({
-        width: 1100, height: 800, minWidth: 900, minHeight: 650,
-        webPreferences: { nodeIntegration: true, contextIsolation: false },
-        backgroundColor: '#0d1117', titleBarStyle: 'hidden', frame: false, show: false,
-        icon: path.join(__dirname, '../../assets/icon.png')
-    });
-
-    const indexPath = path.join(__dirname, '../renderer/index.html');
-    if (fs.existsSync(indexPath)) {
-        mainWindow.loadFile(indexPath);
-    } else {
-        mainWindow.loadFile(path.join(__dirname, '../../src/renderer/index.html'));
-    }
-
-    mainWindow.once('ready-to-show', () => {
-        mainWindow?.show();
-        if (trayEnabled) {
-            createTray();
-        }
-        initializeRepositories();
-    });
-
-    if (process.argv.includes('--dev')) mainWindow.webContents.openDevTools();
-    mainWindow.on('closed', () => { mainWindow = null; });
-
-    mainWindow.on('minimize', (event: any) => {
-        if (trayEnabled && tray) {
-            event.preventDefault();
-            mainWindow?.hide();
-        }
-    });
-
-    mainWindow.on('close', (event: any) => {
-        if (!isQuitting && trayEnabled && tray) {
-            event.preventDefault();
-            mainWindow?.hide();
-        }
-    });
-
-    createMenu();
-    setupIpcHandlers();
-
-    setTimeout(async () => {
-        const xrayPath = getXrayPathFromSettings();
-        if (xrayPath && fs.existsSync(xrayPath)) {
-            const result = await testXray(xrayPath);
-            mainWindow?.webContents.send('collector-log', {
-                message: result.ok ? '✅ Xray test passed' : `⚠️ Xray test failed: ${result.output}`,
-                level: result.ok ? 'success' : 'warning',
-                timestamp: new Date()
-            });
-        } else {
-            mainWindow?.webContents.send('collector-log', {
-                message: '⚠️ Xray not installed. Please download or select path from Settings tab.',
-                level: 'warning',
-                timestamp: new Date()
-            });
-        }
-    }, 2000);
-}
-
-// ===== اصلاح شده =====
-async function initializeRepositories() {
-    try {
-        collector = new Collector('./proxy_output', getRepositoriesPath());
-        setupCollectorEvents();
-        await collector.loadRepositories();
-        const repos = collector.getRepositories();
-        
-        const reposObj: Record<string, any> = {};
-        for (const [name, repo] of repos) {
-            reposObj[name] = repo;
-        }
-        mainWindow?.webContents.send('repositories-loaded', reposObj);
-        
-        await checkForNewRepositories(reposObj);
-        
-    } catch (error) {
-        console.error('Error initializing repositories:', error);
-    }
-}
-
-async function checkForNewRepositories(currentRepos: Record<string, any>) {
-    try {
-        const MASTER_REPO_URL = 'https://raw.githubusercontent.com/xenonama/vasler-repo-list/refs/heads/main/repositories.json';
-        const response = await fetch(MASTER_REPO_URL);
-        if (!response.ok) return;
-        
-        const data: any = await response.json();
-        
-        let repos: Record<string, any> = {};
-        if (data.repositories && typeof data.repositories === 'object') {
-            repos = data.repositories;
-        } else {
-            repos = data;
-        }
-        
-        const excludeKeys = ['version', 'lastUpdated', '_comment', 'meta', 'repositories'];
-        const newRepos: Record<string, any> = {};
-        let newCount = 0;
-        
-        for (const [name, repo] of Object.entries(repos)) {
-            if (excludeKeys.includes(name)) continue;
-            if (!currentRepos[name] && repo && typeof repo === 'object') {
-                const repoAny = repo as any;
-                const files = repoAny.files || [];
-                if (Array.isArray(files) && files.length > 0) {
-                    newRepos[name] = {
-                        type: repoAny.type || 'proxy_list',
-                        files: files
-                    };
-                    newCount++;
-                }
-            }
-        }
-        
-        if (newCount > 0) {
-            mainWindow?.webContents.send('new-repositories-available', {
-                count: newCount,
-                repositories: newRepos
-            });
-        }
-        
-    } catch (error) {
-        console.error('Error checking for new repositories:', error);
-    }
-}
-
-function createMenu() {
-    const menu = Menu.buildFromTemplate([
+function createMenu(): void {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
         { label: 'File', submenu: [
             { label: 'Import Profile', click: () => mainWindow?.webContents.send('menu-import') },
             { label: 'Export Profile', click: () => mainWindow?.webContents.send('menu-export') },
             { type: 'separator' },
-            { label: 'Toggle Tray', click: () => {
-                trayEnabled = !trayEnabled;
-                if (trayEnabled) {
-                    createTray();
-                } else if (tray) {
-                    tray.destroy();
-                    tray = null;
-                }
-                try {
-                    const settingsPath = getSettingsPath();
-                    let settings: any = {};
-                    if (fs.existsSync(settingsPath)) {
-                        settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-                    }
-                    settings.trayEnabled = trayEnabled;
-                    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-                } catch {}
-            } },
-            { type: 'separator' },
-            { role: 'quit' }
+            { label: 'Toggle Tray', click: () => { trayEnabled = !trayEnabled; applyTrayState(); settingsStore.patch('trayEnabled', trayEnabled); } },
+            { type: 'separator' }, { role: 'quit' }
         ]},
         { label: 'View', submenu: [
             { role: 'reload' }, { role: 'toggleDevTools' },
             { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
             { type: 'separator' }, { role: 'togglefullscreen' }
         ]},
-        { label: 'Help', submenu: [
-            { label: 'About Vasler', click: () => showAboutDialog() }
-        ]}
-    ]);
-    Menu.setApplicationMenu(menu);
+        { label: 'Help', submenu: [{ label: 'About Vasler', click: showAbout }] }
+    ]));
 }
 
-function showAboutDialog() {
+function applyTrayState(): void {
+    if (trayEnabled) { if (!tray) createTray(); }
+    else if (tray) { tray.destroy(); tray = null; }
+}
+
+function showAbout(): void {
     dialog.showMessageBox(mainWindow!, {
         type: 'info', title: 'About Vasler',
-        message: 'Vasler v1.0.0\nProfessional Proxy & Config Collector',
-        detail: 'Built with Electron, TypeScript, and CustomTkinter'
+        message: 'Vasler v2.0.0\nProfessional Proxy & Config Collector',
+        detail: 'Electron • TypeScript • contextIsolation'
     });
 }
 
-function setupIpcHandlers() {
-    ipcMain.handle('minimize-window', () => {
-        if (trayEnabled && tray) {
-            mainWindow?.hide();
-        } else {
-            mainWindow?.minimize();
-        }
-    });
-    ipcMain.handle('maximize-window', () => {
-        if (mainWindow?.isMaximized()) mainWindow?.unmaximize();
-        else mainWindow?.maximize();
-    });
-    ipcMain.handle('close-window', () => {
-        if (trayEnabled && tray) {
-            mainWindow?.hide();
-        } else {
-            isQuitting = true;
-            mainWindow?.close();
-        }
-    });
+// ============================================================
+//  Collector wiring
+// ============================================================
+function ensureCollector(outputDir?: string): Collector {
+    if (!collector) {
+        collector = new Collector(paths, paths.repositoriesFile);
+        collector.on('log', d => { if (!mainWindow || mainWindow.isDestroyed()) return; mainWindow.webContents.send('collector-log', d); });
+        collector.on('status', s => { if (!mainWindow || mainWindow.isDestroyed()) return; mainWindow.webContents.send('collector-status', s); });
+        collector.on('complete', stats => {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            mainWindow.webContents.send('collector-complete', stats);
+            if (tray) { tray.setToolTip(`🚀 Vasler — ${stats.totalProxies} proxies`); updateTrayMenu(); }
+        });
+        collector.on('error', e => { if (!mainWindow || mainWindow.isDestroyed()) return; mainWindow.webContents.send('collector-error', e); });
+    }
+    // keep output dir in sync with Settings, but never yank it mid-run
+    if (outputDir && !collector.running) {
+        collector.outputDir = paths.resolveOutput(outputDir);
+    }
+    return collector;
+}
 
-    ipcMain.handle('toggle-tray', async (event: any, enabled: boolean) => {
-        trayEnabled = enabled;
-        if (trayEnabled) {
-            if (!tray) createTray();
-        } else {
-            if (tray) {
-                tray.destroy();
-                tray = null;
-            }
+async function initializeRepositories(): Promise<void> {
+    try {
+        const c = ensureCollector();
+        await c.loadRepositories();
+        c.outputDir = paths.defaultOutputDir();
+        pushRepositories();
+        checkForNewRepositories().catch(() => {});
+    } catch (err) {
+        console.error('init repos failed:', err);
+    }
+}
+
+function pushRepositories(): void {
+    if (!collector || !mainWindow || mainWindow.isDestroyed()) return;
+    const obj: Record<string, unknown> = {};
+    for (const [name, repo] of collector.getRepositories()) obj[name] = repo;
+    mainWindow.webContents.send('repositories-loaded', obj);
+}
+
+const MASTER_REPO_URL = 'https://raw.githubusercontent.com/xenonama/vasler-repo-list/refs/heads/main/repositories.json';
+async function fetchMasterRepos(): Promise<Record<string, any> | null> {
+    try {
+        const res = await fetch(MASTER_REPO_URL);
+        if (!res.ok) return null;
+        const data: any = await res.json();
+        const repos = data.repositories && typeof data.repositories === 'object' ? data.repositories : data;
+        const out: Record<string, any> = {};
+        for (const [name, repo] of Object.entries(repos)) {
+            if (['version', 'lastUpdated', '_comment', 'meta', 'repositories'].includes(name)) continue;
+            const files = (repo as any)?.files;
+            if (Array.isArray(files) && files.length) out[name] = { type: (repo as any).type || 'proxy_list', files };
         }
-        try {
-            const settingsPath = getSettingsPath();
-            let settings: any = {};
-            if (fs.existsSync(settingsPath)) {
-                settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-            }
-            settings.trayEnabled = trayEnabled;
-            fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-        } catch {}
+        return Object.keys(out).length ? out : null;
+    } catch { return null; }
+}
+
+async function checkForNewRepositories(): Promise<void> {
+    if (!collector) return;
+    const master = await fetchMasterRepos();
+    if (!master) return;
+    const fresh: Record<string, any> = {};
+    for (const [name, repo] of Object.entries(master)) {
+        if (!collector.getRepositories().has(name)) fresh[name] = repo;
+    }
+    if (Object.keys(fresh).length && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('new-repositories-available', { count: Object.keys(fresh).length, repositories: fresh });
+    }
+}
+
+// ============================================================
+//  IPC surface
+// ============================================================
+function setupIpcHandlers(): void {
+
+    // ---- window ----
+    ipcMain.handle('minimize-window', () => { trayEnabled && tray ? hideMainWindow() : mainWindow?.minimize(); });
+    ipcMain.handle('maximize-window', () => { if (mainWindow?.isMaximized()) mainWindow.unmaximize(); else mainWindow?.maximize(); });
+    ipcMain.handle('close-window', () => { trayEnabled && tray ? hideMainWindow() : (isQuitting = true, mainWindow?.close()); });
+
+    // ---- tray ----
+    ipcMain.handle('toggle-tray', (_e, enabled: boolean) => {
+        trayEnabled = !!enabled; applyTrayState(); settingsStore.patch('trayEnabled', trayEnabled);
         return trayEnabled;
     });
+    ipcMain.handle('get-tray-status', () => trayEnabled);
 
-    ipcMain.handle('get-tray-status', () => {
-        return trayEnabled;
-    });
-
-    ipcMain.handle('get-xray-path', () => {
-        return getXrayPathFromSettings();
-    });
-
-    ipcMain.handle('set-xray-path', async (event: any, xrayPath: string) => {
-        saveXrayPathToSettings(xrayPath);
+    // ---- settings ----
+    ipcMain.handle('get-settings', () => settingsStore.load());
+    ipcMain.handle('save-settings', (_e, partial: Partial<AppSettings>) => {
+        if (!partial || typeof partial !== 'object') return false;
+        const saved = settingsStore.save(partial);
+        if (typeof saved.trayEnabled === 'boolean' && saved.trayEnabled !== trayEnabled) {
+            trayEnabled = saved.trayEnabled; applyTrayState();
+        }
         return true;
     });
+    ipcMain.handle('reset-settings', () => { settingsStore.reset(); return settingsStore.load(); });
 
-    ipcMain.handle('check-update', async (event: any, currentVersion: string) => {
+    // ---- repositories ----
+    ipcMain.handle('load-repositories', async () => { await ensureCollector().loadRepositories(); pushRepositories(); return true; });
+    ipcMain.handle('add-repository', async (_e, name: string, repo: any) => {
+        if (typeof name !== 'string' || !name.trim()) return { success: false, error: 'Name is empty' };
+        if (name.length > 120) return { success: false, error: 'Name too long (max 120)' };
+        if (!repo || !Array.isArray(repo.files) || !repo.files.length) return { success: false, error: 'No URLs/channels provided' };
+        const files = repo.files.map(String).map((s: string) => s.trim()).filter(Boolean);
+        if (!files.length) return { success: false, error: 'All links were blank' };
+        const c = ensureCollector();
+        // a fresh collector that was never loaded must not overwrite the file with an empty map
+        if (c.getRepositories().size === 0) await c.loadRepositories();
+        const replaced = c.getRepositories().has(name.trim());
+        await c.addRepository(name.trim(), { type: String(repo.type || 'proxy_list'), files });
+        pushRepositories();
+        return { success: true, replaced };
+    });
+    ipcMain.handle('remove-repository', async (_e, name: string) => {
+        await ensureCollector().removeRepository(String(name)); pushRepositories(); return true;
+    });
+    ipcMain.handle('get-repositories', () => {
+        const obj: Record<string, unknown> = {};
+        for (const [n, r] of ensureCollector().getRepositories()) obj[n] = r;
+        return obj;
+    });
+    ipcMain.handle('save-repositories-status', async (_e, status: Record<string, boolean>) => {
         try {
-            const VERSION_URL = 'https://raw.githubusercontent.com/xenonama/vasler/main/version.json';
-            const response = await fetch(VERSION_URL);
-            if (!response.ok) {
-                return { hasUpdate: false, error: `HTTP ${response.status}` };
+            if (!status || typeof status !== 'object') return false;
+            const file = paths.repositoriesFile;
+            let repos: Record<string, unknown> = {};
+            if (fs.existsSync(file)) {
+                const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+                repos = data.repositories || data; // wrapper or legacy flat
+                if (repos === data) {
+                    // flat: strip meta keys
+                    for (const k of Object.keys(repos)) {
+                        if (['version', 'lastUpdated', '_comment', 'meta', 'status', 'repositories'].includes(k)) delete (repos as any)[k];
+                    }
+                }
             }
-            const data: any = await response.json();
-            const latestVersion = data.version || '0.0.0';
-            const hasUpdate = latestVersion !== currentVersion;
-            return {
-                hasUpdate,
-                latestVersion,
-                changelog: data.changelog || 'No changelog provided',
-                downloadUrl: data.downloadUrl || 'https://github.com/xenonama/vasler/releases/latest'
-            };
-        } catch (error: any) {
-            return { hasUpdate: false, error: error.message };
-        }
-    });
-
-    ipcMain.handle('open-external', async (event: any, url: string) => {
-        await shell.openExternal(url);
-    });
-
-    ipcMain.handle('select-directory', async () => {
-        const result = await dialog.showOpenDialog(mainWindow!, { properties: ['openDirectory'] });
-        return result.filePaths[0] || '';
-    });
-    ipcMain.handle('open-output', async (event: any, dir: string) => {
-        const outputPath = path.resolve(dir);
-        if (fs.existsSync(outputPath)) shell.openPath(outputPath);
-    });
-
-    ipcMain.handle('load-repositories', async () => {
-        if (!collector) {
-            collector = new Collector('./proxy_output', getRepositoriesPath());
-            setupCollectorEvents();
-        }
-        await collector.loadRepositories();
-        return collector.getRepositories();
-    });
-    ipcMain.handle('add-repository', async (event: any, name: string, repo: any) => {
-        if (collector) { await collector.addRepository(name, repo); return true; }
-        return false;
-    });
-    ipcMain.handle('remove-repository', async (event: any, name: string) => {
-        if (collector) { await collector.removeRepository(name); return true; }
-        return false;
-    });
-    ipcMain.handle('get-repositories', async () => {
-        if (collector) {
-            const repos = collector.getRepositories();
-            const obj: Record<string, any> = {};
-            for (const [name, repo] of repos) obj[name] = repo;
-            return obj;
-        }
-        return {};
-    });
-
-    ipcMain.handle('save-repositories-status', async (event: any, status: Record<string, boolean>) => {
-        try {
-            const repoPath = getRepositoriesPath();
-            let data: any = {};
-            if (fs.existsSync(repoPath)) {
-                data = JSON.parse(fs.readFileSync(repoPath, 'utf-8'));
+            fs.writeFileSync(file, JSON.stringify({ repositories: repos, status }, null, 2));
+            // live-sync so an immediate Start Collection honours the toggles
+            if (collector && collector.getRepositories().size > 0) {
+                collector.applyStatusMap(status);
             }
-            data.status = status;
-            fs.writeFileSync(repoPath, JSON.stringify(data, null, 2));
             return true;
-        } catch (error) {
-            return false;
-        }
+        } catch { return false; }
     });
-
     ipcMain.handle('get-repositories-status', async () => {
         try {
-            const repoPath = getRepositoriesPath();
-            if (fs.existsSync(repoPath)) {
-                const data = JSON.parse(fs.readFileSync(repoPath, 'utf-8'));
-                return data.status || {};
-            }
-            return {};
-        } catch {
-            return {};
-        }
+            const file = paths.repositoriesFile;
+            if (!fs.existsSync(file)) return {};
+            return JSON.parse(fs.readFileSync(file, 'utf-8')).status || {};
+        } catch { return {}; }
     });
-
     ipcMain.handle('sync-repositories', async () => {
         try {
-            const MASTER_REPO_URL = 'https://raw.githubusercontent.com/xenonama/vasler-repo-list/refs/heads/main/repositories.json';
-            const response = await fetch(MASTER_REPO_URL);
-            if (!response.ok) {
-                return { success: false, count: 0, error: `HTTP ${response.status}` };
-            }
-            const data: any = await response.json();
-
-            let repos: Record<string, any> = {};
-            if (data.repositories && typeof data.repositories === 'object') {
-                repos = data.repositories;
-            } else {
-                repos = data;
-            }
-
-            const excludeKeys = ['version', 'lastUpdated', '_comment', 'meta', 'repositories'];
-            const filteredRepos: Record<string, any> = {};
-            for (const [name, repo] of Object.entries(repos)) {
-                if (excludeKeys.includes(name)) continue;
-                if (repo && typeof repo === 'object') {
-                    const repoAny = repo as any;
-                    const files = repoAny.files || [];
-                    if (Array.isArray(files) && files.length > 0) {
-                        filteredRepos[name] = {
-                            type: repoAny.type || 'proxy_list',
-                            files: files
-                        };
-                    }
-                }
-            }
-
+            const master = await fetchMasterRepos();
+            if (!master) return { success: false, count: 0, error: 'Fetch failed' };
             let count = 0;
-            if (collector) {
-                for (const [name, repo] of Object.entries(filteredRepos)) {
-                    const existing = collector.getRepositories().get(name);
-                    if (!existing) {
-                        await collector.addRepository(name, repo as any);
-                        count++;
-                    }
-                }
+            const c = ensureCollector();
+            for (const [name, repo] of Object.entries(master)) {
+                if (!c.getRepositories().has(name)) { await c.addRepository(name, repo as any); count++; }
             }
-
-            if (count > 0) {
-                const allRepos = collector?.getRepositories();
-                const reposObj: Record<string, any> = {};
-                if (allRepos) {
-                    for (const [name, repo] of allRepos) {
-                        reposObj[name] = repo;
-                    }
-                }
-                mainWindow?.webContents.send('repositories-loaded', reposObj);
-            }
-
+            pushRepositories();
             return { success: true, count };
-        } catch (error: any) {
-            return { success: false, count: 0, error: error.message };
-        }
+        } catch (err: any) { return { success: false, count: 0, error: err.message }; }
     });
 
-    ipcMain.handle('start-collection', async (event: any, settings: any) => {
-        const outputDir = settings.outputDir || './proxy_output';
-        if (!collector) {
-            collector = new Collector(outputDir, getRepositoriesPath());
-            setupCollectorEvents();
-            await collector.loadRepositories();
-        } else {
-            if (collector.outputDir !== outputDir) {
-                collector.outputDir = outputDir;
-            }
-        }
-        
-        mainWindow?.webContents.send('collector-status', {
-            message: '🚀 Starting collection...',
-            status: 'collecting',
-            proxiesFound: 0,
-            configsFound: 0
-        });
-        
-        await collector.start(settings);
-        updateTrayMenu();
-    });
-    ipcMain.handle('stop-collection', async () => {
-        if (collector) collector.stop();
-        updateTrayMenu();
-    });
-
-    ipcMain.handle('get-results', async () => {
-        if (!collector) {
-            return { totalProxies: 0, totalConfigs: 0, sources: '0/0' };
-        }
-        const stats = collector.stats;
-        return {
-            totalProxies: stats.totalProxies,
-            totalConfigs: stats.totalConfigs,
-            sources: `${stats.successfulSources}/${stats.totalSources}`,
-            duration: stats.endTime ? ((stats.endTime.getTime() - stats.startTime.getTime()) / 1000).toFixed(2) : '0'
-        };
-    });
-    ipcMain.handle('get-proxies', async (event: any, type: string, limit: number = 20000) => {
-        if (!collector) return [];
-        const allProxies: any[] = [];
-        let proxySet;
-        if (type === 'http') {
-            proxySet = collector.proxies.get('http');
-        } else if (type === 'mtproto') {
-            proxySet = collector.proxies.get('mtproto');
-        } else if (type === 'configs') {
-            return collector.configs.slice(0, limit).map(c => c.raw);
-        }
-        if (!proxySet) return [];
-        let count = 0;
-        for (const p of proxySet) {
-            if (count >= limit) break;
-            if (p.rawLink) {
-                allProxies.push(p.rawLink);
-            } else {
-                allProxies.push(`${p.ip}:${p.port}`);
-            }
-            count++;
-        }
-        return allProxies;
-    });
-    ipcMain.handle('get-configs-by-type', async (event: any, protocol: string, limit: number = 20000) => {
-        if (!collector) return [];
-        let configs = collector.configs;
-        if (protocol !== 'all') {
-            configs = configs.filter(c => c.protocol === protocol);
-        }
-        return configs.slice(0, limit).map(c => c.raw);
-    });
-
-    ipcMain.handle('ping-all-configs', async (event: any, configs: string[]) => {
-        const latencies: Record<string, number> = {};
-        const xrayPath = getXrayPathFromSettings();
-        const useXray = xrayPath && fs.existsSync(xrayPath);
-
-        if (!useXray) {
-            mainWindow?.webContents.send('collector-log', {
-                message: '⚠️ Xray not installed. Please download or select Xray path from Settings tab.',
-                level: 'warning',
-                timestamp: new Date()
-            });
-            for (const raw of configs) { latencies[raw] = -1; }
-            return { latencies };
-        }
-
-        const result = await testXray(xrayPath);
-        if (!result.ok) {
-            mainWindow?.webContents.send('collector-log', {
-                message: `❌ Xray test failed: ${result.output}`,
-                level: 'error',
-                timestamp: new Date()
-            });
-            for (const raw of configs) { latencies[raw] = -1; }
-            return { latencies };
-        }
-
-        const limited = configs.slice(0, 200);
-        let index = 0;
-        for (const raw of limited) {
-            index++;
-            if (index % 10 === 0) {
-                mainWindow?.webContents.send('collector-log', {
-                    message: `⏳ Pinging ${index}/${limited.length}...`,
-                    level: 'debug',
-                    timestamp: new Date()
-                });
-            }
-            const latency = await pingWithXray(raw, xrayPath, 3000);
-            latencies[raw] = latency;
-        }
-
-        mainWindow?.webContents.send('collector-log', {
-            message: `✅ Ping completed: ${limited.length} configs tested`,
-            level: 'success',
-            timestamp: new Date()
-        });
-        return { latencies };
-    });
-
-    ipcMain.handle('ping-single-config', async (event: any, raw: string) => {
-        const xrayPath = getXrayPathFromSettings();
-        const useXray = xrayPath && fs.existsSync(xrayPath);
-        if (useXray) {
-            const latency = await pingWithXray(raw, xrayPath, 3000);
-            return { latency };
-        }
-        return { latency: -1 };
-    });
-
-    ipcMain.handle('deep-scan-configs', async (event: any, configs: string[]) => {
-        const latencies: Record<string, number> = {};
-        const xrayPath = getXrayPathFromSettings();
-        const useXray = xrayPath && fs.existsSync(xrayPath);
-
-        if (!useXray) {
-            mainWindow?.webContents.send('collector-log', {
-                message: '⚠️ Xray not installed. Please download or select Xray path from Settings tab.',
-                level: 'warning',
-                timestamp: new Date()
-            });
-            for (const raw of configs) { latencies[raw] = -1; }
-            return { latencies };
-        }
-
-        const result = await testXray(xrayPath);
-        if (!result.ok) {
-            mainWindow?.webContents.send('collector-log', {
-                message: `❌ Xray test failed: ${result.output}`,
-                level: 'error',
-                timestamp: new Date()
-            });
-            for (const raw of configs) { latencies[raw] = -1; }
-            return { latencies };
-        }
-
-        const limited = configs.slice(0, 200);
-        let index = 0;
-        for (const raw of limited) {
-            index++;
-            if (index % 10 === 0) {
-                mainWindow?.webContents.send('collector-log', {
-                    message: `🔥 Deep scan: ${index}/${limited.length}...`,
-                    level: 'debug',
-                    timestamp: new Date()
-                });
-            }
-            let bestLatency = -1;
-            for (let attempt = 0; attempt < 3; attempt++) {
-                const latency = await pingWithXray(raw, xrayPath, 5000);
-                if (latency > 0 && (bestLatency === -1 || latency < bestLatency)) {
-                    bestLatency = latency;
-                }
-                if (bestLatency > 0 && bestLatency < 100) break;
-            }
-            latencies[raw] = bestLatency;
-        }
-
-        mainWindow?.webContents.send('collector-log', {
-            message: `🔥 Deep scan completed: ${limited.length} configs tested`,
-            level: 'success',
-            timestamp: new Date()
-        });
-        return { latencies };
-    });
-
-    ipcMain.handle('ping-single-config-deep', async (event: any, raw: string) => {
-        const xrayPath = getXrayPathFromSettings();
-        const useXray = xrayPath && fs.existsSync(xrayPath);
-        if (useXray) {
-            let bestLatency = -1;
-            for (let attempt = 0; attempt < 3; attempt++) {
-                const latency = await pingWithXray(raw, xrayPath, 5000);
-                if (latency > 0 && (bestLatency === -1 || latency < bestLatency)) {
-                    bestLatency = latency;
-                }
-                if (bestLatency > 0 && bestLatency < 100) break;
-            }
-            return { latency: bestLatency };
-        }
-        return { latency: -1 };
-    });
-
-    ipcMain.handle('download-xray', async (event: any) => {
-        const win = BrowserWindow.getFocusedWindow();
-        if (!win) return { success: false, error: 'No window' };
+    // ---- collection ----
+    ipcMain.handle('start-collection', async (_e, userSettings: Partial<AppSettings>) => {
+        const merged = settingsStore.save(userSettings || {});
+        const c = ensureCollector(merged.outputDir);
         try {
-            const platform = process.platform;
-            let url = '', fileName = '';
-            const XRAY_VERSION = '1.8.24';
-            if (platform === 'win32') {
-                url = `https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-windows-64.zip`;
-                fileName = 'xray.exe';
-            } else if (platform === 'linux') {
-                url = `https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip`;
-                fileName = 'xray';
-            } else if (platform === 'darwin') {
-                url = `https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-macos-64.zip`;
-                fileName = 'xray';
-            } else {
-                return { success: false, error: 'Unsupported platform' };
+            await c.loadRepositories();
+            sendLog('🚀 Starting collection…', 'info');
+            await c.start(merged);
+        } catch (err: any) {
+            // surface the failure to the renderer so Start/Stop buttons resync
+            sendLog(`❌ Collection failed: ${err.message}`, 'error');
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('collector-error', { message: err.message });
             }
-            const userDataPath = app.getPath('userData');
-            const xrayDir = path.join(userDataPath, 'xray');
-            if (!fs.existsSync(xrayDir)) fs.mkdirSync(xrayDir, { recursive: true });
-            const zipPath = path.join(xrayDir, 'xray.zip');
-            win.webContents.send('xray-download-progress', { progress: 0, status: 'start' });
-            const response = await axios({
-                method: 'get', url, responseType: 'stream', timeout: 120000,
-                onDownloadProgress: (progressEvent) => {
-                    const percent = Math.round((progressEvent.loaded * 100) / (progressEvent.total || 1));
-                    win.webContents.send('xray-download-progress', { progress: percent, status: 'downloading' });
-                }
-            });
-            const writer = fs.createWriteStream(zipPath);
-            response.data.pipe(writer);
-            await new Promise<void>((resolve, reject) => {
-                writer.on('finish', () => resolve());
-                writer.on('error', reject);
-            });
-            const AdmZip = require('adm-zip');
-            const zip = new AdmZip(zipPath);
-            zip.extractAllTo(xrayDir, true);
-            fs.unlinkSync(zipPath);
-            if (platform !== 'win32') {
-                fs.chmodSync(path.join(xrayDir, fileName), '755');
-            }
-            const xrayPath = path.join(xrayDir, fileName);
-            win.webContents.send('xray-download-progress', { progress: 100, status: 'done' });
-            return { success: true, path: xrayPath };
-        } catch (error: any) {
-            win.webContents.send('xray-download-progress', { progress: 0, status: 'error', error: error.message });
-            return { success: false, error: error.message };
-        }
-    });
-
-    ipcMain.handle('select-xray-file', async () => {
-        const result = await dialog.showOpenDialog(mainWindow!, {
-            properties: ['openFile'],
-            filters: [{ name: 'Executable', extensions: ['exe', ''] }, { name: 'All Files', extensions: ['*'] }]
-        });
-        if (!result.canceled && result.filePaths.length > 0) {
-            return result.filePaths[0];
-        }
-        return null;
-    });
-}
-
-function setupCollectorEvents() {
-    if (!collector) return;
-    collector.on('log', (data) => mainWindow?.webContents.send('collector-log', data));
-    collector.on('progress', (data) => mainWindow?.webContents.send('collector-progress', data));
-    collector.on('status', (status) => mainWindow?.webContents.send('collector-status', status));
-    collector.on('complete', (stats) => {
-        mainWindow?.webContents.send('collector-complete', stats);
-        if (tray) {
-            tray.setToolTip(`🚀 Vasler - ${stats.totalProxies} proxies found`);
+            throw err; // invoke() rejection lets renderer catch{} reset its own state
+        } finally {
             updateTrayMenu();
         }
     });
-    collector.on('error', (error) => mainWindow?.webContents.send('collector-error', error));
+    ipcMain.handle('stop-collection', async () => {
+        collector?.stop();
+        updateTrayMenu();
+        return true;
+    });
+
+    ipcMain.handle('get-results', () => {
+        if (!collector) return { totalProxies: 0, totalConfigs: 0, sources: '0/0', duration: '0', duplicates: 0, rejected: 0 };
+        const s = collector.stats;
+        return {
+            totalProxies: s.totalProxies,
+            totalConfigs: s.totalConfigs,
+            sources: `${s.successfulSources}/${s.totalSources}`,
+            duration: (((s.endTime || new Date()).getTime() - s.startTime.getTime()) / 1000).toFixed(1),
+            duplicates: s.duplicatesSkipped,
+            rejected: s.rejectedLines
+        };
+    });
+
+    ipcMain.handle('get-proxies', (_e, type: string, limit: number) => {
+        if (!collector) return [];
+        const cap = Math.max(1, Math.min(Number(limit) || 20000, 200000));
+        if (String(type) === 'configs') return collector.configs.slice(0, cap).map(c => c.raw);
+        const bucket = collector.proxies.get(String(type));
+        if (!bucket) return [];
+        const out: string[] = [];
+        for (const p of bucket.values()) {
+            if (out.length >= cap) break;
+            out.push(p.rawLink || `${p.ip}:${p.port}`);
+        }
+        return out;
+    });
+
+    ipcMain.handle('get-configs-by-type', (_e, protocol: string, limit: number) => {
+        if (!collector) return [];
+        const cap = Math.max(1, Math.min(Number(limit) || 20000, 200000));
+        let configs = collector.configs;
+        if (protocol !== 'all') configs = configs.filter(c => c.protocol === protocol);
+        return configs.slice(0, cap).map(c => ({ raw: c.raw, tags: c.tags || [] }));
+    });
+
+    // ---- pinger / testing ----
+    ipcMain.handle('ping-all-configs', async (_e, configs: string[]) => {
+        const latencies: Record<string, number> = {};
+        const failover = { fails: 0 };
+        const list = (Array.isArray(configs) ? configs : []).map(String).slice(0, 200);
+        const xrayBase = await requireXray();
+        if (!xrayBase) { for (const raw of list) latencies[raw] = -1; return { latencies }; }
+        let current = xrayBase;
+        let i = 0;
+        for (const raw of list) {
+            i++;
+            if (i % 10 === 0) sendLog(`⏳ Ping ${i}/${list.length}…`, 'debug');
+            const ms = await pingWithXray(raw, current, 3000, () => { failover.fails++; });
+            latencies[raw] = ms;
+            if (ms === -1) failover.fails++; else failover.fails = 0;
+            const swapped = await requireXray(failover);
+            if (swapped && swapped !== current) current = swapped;
+        }
+        sendLog(`✅ Ping complete: ${list.length} tested`, 'success');
+        return { latencies };
+    });
+
+    ipcMain.handle('ping-single-config', async (_e, raw: string) => {
+        const xrayPath = await requireXray();
+        if (!xrayPath) return { latency: -1 };
+        return { latency: await pingWithXray(String(raw), xrayPath, 3000) };
+    });
+
+    ipcMain.handle('deep-scan-configs', async (_e, configs: string[]) => {
+        const latencies: Record<string, number> = {};
+        const failover = { fails: 0 };
+        const list = (Array.isArray(configs) ? configs : []).map(String).slice(0, 200);
+        let current = await requireXray();
+        if (!current) { for (const raw of list) latencies[raw] = -1; return { latencies }; }
+        let i = 0;
+        for (const raw of list) {
+            i++;
+            if (i % 10 === 0) sendLog(`🔥 Deep scan ${i}/${list.length}…`, 'debug');
+            let best = -1;
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const ms = await pingWithXray(raw, current, 5000, () => { failover.fails++; });
+                if (ms > 0) { best = best === -1 ? ms : Math.min(best, ms); failover.fails = 0; }
+                else failover.fails++;
+                if (best > 0 && best < 100) break;
+                const swapped = await requireXray(failover);
+                if (swapped && swapped !== current) { current = swapped; sendLog(`🔁 Failover → ${swapped}`, 'info'); }
+            }
+            latencies[raw] = best;
+        }
+        sendLog(`🔥 Deep scan complete: ${list.length} tested`, 'success');
+        return { latencies };
+    });
+
+    ipcMain.handle('ping-single-config-deep', async (_e, raw: string) => {
+        const xrayPath = await requireXray();
+        if (!xrayPath) return { latency: -1 };
+        let best = -1;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const ms = await pingWithXray(String(raw), xrayPath, 5000);
+            if (ms > 0) best = best === -1 ? ms : Math.min(best, ms);
+            if (best > 0 && best < 100) break;
+        }
+        return { latency: best };
+    });
+
+    /** Feature: single config test */
+    ipcMain.handle('test-single-config', async (_e, payload: { raw: string; deep?: boolean }) => {
+        const raw = typeof payload === 'string' ? payload : String(payload?.raw || '');
+        const deep = typeof payload === 'object' && !!payload?.deep;
+        if (!raw) return { raw: '', valid: false, tcpMs: -1, xrayOk: false, detail: 'empty input' };
+        return testSingleConfig(raw.slice(0, 4096), deep);
+    });
+
+    // ---- xray management ----
+    ipcMain.handle('get-xray-path', () => settingsStore.load().xrayPath || null);
+    ipcMain.handle('set-xray-path', async (_e, candidate: string) => {
+        const p = String(candidate || '');
+        if (!p) return { success: false, error: 'Empty path' };
+        const fc = xrayManager.validateFile(p);
+        if (!fc.ok) return { success: false, error: `${fc.reason}: ${fc.detail}` };
+        const full = await xrayManager.validateFull(p);
+        if (!full.ok) return { success: false, error: `${full.reason}: ${full.detail}` };
+        settingsStore.patch('xrayPath', p);
+        invalidateXrayCache();
+        return { success: true, version: full.version };
+    });
+    ipcMain.handle('xray-get-info', async (_e, force?: boolean) =>
+        xrayInfoPayload(await resolveActiveXray(!!force)));
+    ipcMain.handle('xray-validate', async () =>
+        xrayInfoPayload(await resolveActiveXray(true)));
+    ipcMain.handle('xray-reset', async () => {
+        settingsStore.remove('xrayPath');
+        invalidateXrayCache();
+        return xrayInfoPayload(await resolveActiveXray(true));
+    });
+    ipcMain.handle('select-xray-file', async () => {
+        const res = await dialog.showOpenDialog(mainWindow!, {
+            title: 'Select Xray executable',
+            properties: ['openFile'],
+            filters: process.platform === 'win32'
+                ? [{ name: 'Executable', extensions: ['exe'] }, { name: 'All Files', extensions: ['*'] }]
+                : [{ name: 'All Files', extensions: ['*'] }]
+        });
+        return (!res.canceled && res.filePaths.length) ? res.filePaths[0] : null;
+    });
+
+    ipcMain.handle('download-xray', async () => {
+        const win = mainWindow; if (!win) return { success: false, error: 'No window' };
+        try {
+            const info = xrayManager.getDownloadInfo(process.platform);
+            if (!info) return { success: false, error: `Unsupported platform ${process.platform}/${process.arch}` };
+            const dir = xrayManager.ensureDefaultDir();
+            const zipPath = path.join(dir, 'xray.zip');
+            win.webContents.send('xray-download-progress', { progress: 0, status: 'start' });
+
+            const res = await axios({ method: 'get', url: info.url, responseType: 'stream', timeout: 120000 });
+            const total = parseInt((res.headers['content-length'] as string) || '0', 10);
+            let loaded = 0;
+            res.data.on('data', (chunk: Buffer) => {
+                loaded += chunk.length;
+                win.webContents.send('xray-download-progress', {
+                    progress: total ? Math.round(loaded * 100 / total) : 0, status: 'downloading'
+                });
+            });
+            const writer = fs.createWriteStream(zipPath);
+            res.data.pipe(writer);
+            await new Promise<void>((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
+
+            const AdmZip = require('adm-zip');
+            new AdmZip(zipPath).extractAllTo(dir, true);
+            fs.rmSync(zipPath, { force: true });
+            if (process.platform !== 'win32') { try { fs.chmodSync(path.join(dir, info.fileName), '755'); } catch {} }
+
+            invalidateXrayCache();
+            const validation = await xrayManager.validateFull(path.join(dir, info.fileName));
+            win.webContents.send('xray-download-progress', { progress: 100, status: 'done' });
+            if (!validation.ok) return { success: false, error: `Post-download validation failed (${validation.reason})` };
+            return { success: true, path: path.join(dir, info.fileName), version: validation.version };
+        } catch (err: any) {
+            win.webContents.send('xray-download-progress', { progress: 0, status: 'error', error: err.message });
+            return { success: false, error: err.message };
+        }
+    });
+
+    // ---- misc ----
+    ipcMain.handle('select-directory', async () => {
+        const res = await dialog.showOpenDialog(mainWindow!, { properties: ['openDirectory'] });
+        return res.filePaths[0] || '';
+    });
+    ipcMain.handle('open-output', (_e, dir: string) => {
+        const p = paths.resolveOutput(String(dir || ''));
+        if (fs.existsSync(p)) shell.openPath(p);
+    });
+    ipcMain.handle('open-external', (_e, url: string) => {
+        if (safeExternal(String(url))) return shell.openExternal(String(url));
+    });
+    ipcMain.handle('check-update', async (_e, currentVersion: string) => {
+        try {
+            const res = await fetch('https://raw.githubusercontent.com/xenonama/vasler/main/version.json');
+            if (!res.ok) return { hasUpdate: false, error: `HTTP ${res.status}` };
+            const data: any = await res.json();
+            const latest = String(data.version || '0.0.0');
+            return {
+                hasUpdate: latest !== String(currentVersion),
+                latestVersion: latest,
+                changelog: data.changelog || '',
+                downloadUrl: data.downloadUrl || 'https://github.com/xenonama/vasler/releases/latest'
+            };
+        } catch (err: any) { return { hasUpdate: false, error: err.message }; }
+    });
 }
 
-app.whenReady().then(createWindow);
+// ============================================================
+//  Window bootstrap
+// ============================================================
+function createWindow(): void {
+    trayEnabled = settingsStore.load().trayEnabled !== false;
 
-app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
-        app.quit();
-    }
-});
+    mainWindow = new BrowserWindow({
+        width: 1180, height: 820, minWidth: 720, minHeight: 560,
+        webPreferences: {
+            preload: path.join(__dirname, 'preload.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            spellcheck: false
+        },
+        backgroundColor: '#0d1117',
+        frame: false, show: false,
+        icon: path.join(app.getAppPath(), 'assets/icon.png')
+    });
 
-app.on('activate', () => {
-    if (mainWindow === null) {
-        createWindow();
-    }
-});
+    // dist/renderer (copied by build) first, src/renderer fallback for dev without copy
+    const rendererCandidates = [
+        path.join(__dirname, '../renderer/index.html'),
+        path.join(app.getAppPath(), 'src/renderer/index.html')
+    ];
+    const indexHtml = rendererCandidates.find(p => fs.existsSync(p)) || rendererCandidates[0];
+    mainWindow.loadFile(indexHtml);
 
+    mainWindow.once('ready-to-show', () => {
+        mainWindow?.show();
+        if (trayEnabled) createTray();
+        initializeRepositories();
+        setTimeout(async () => {
+            const res = await resolveActiveXray(true);
+            if (res.activePath) {
+                sendLog(`✅ Xray ready: v${res.validation?.version} (${res.source === 'auto' ? 'bundled' : 'custom'} @ ${res.activePath})`, 'success');
+            } else {
+                sendLog(`⚠️ No Xray binary (${res.validation?.detail || 'not found'}). Use ⬇ Download or 📂 Change Path in Settings.`, 'warning');
+            }
+        }, 1500);
+    });
+
+    if (process.argv.includes('--dev')) mainWindow.webContents.openDevTools();
+
+    mainWindow.on('closed', () => { mainWindow = null; });
+    mainWindow.on('minimize', (...args: unknown[]) => {
+        if (trayEnabled && tray) {
+            (args[0] as any)?.preventDefault?.();
+            mainWindow?.hide();
+        }
+    });
+    mainWindow.on('close', (event) => {
+        if (!isQuitting && trayEnabled && tray) { event.preventDefault(); mainWindow?.hide(); }
+    });
+
+    createMenu();
+    setupIpcHandlers();
+
+    // hardening: block popups/window.open
+    mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+}
+
+// ============================================================
+//  App lifecycle
+// ============================================================
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+    app.quit();
+} else {
+    app.on('second-instance', showMainWindow);
+    app.whenReady().then(createWindow);
+}
+
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('activate', () => { if (!mainWindow) createWindow(); });
 app.on('before-quit', () => {
     isQuitting = true;
-    if (tray) {
-        tray.destroy();
-        tray = null;
-    }
+    collector?.stop();
+    if (tray) { tray.destroy(); tray = null; }
+    cleanupAllTemp();
 });

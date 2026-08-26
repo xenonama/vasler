@@ -1,471 +1,156 @@
 import * as fs from 'fs';
-import * as path from 'path';
 import { EventEmitter } from 'events';
-import { Proxy, Config, Repository, CollectionStats, ProxyProtocol } from '../types';
+import * as crypto from 'crypto';
+import { Proxy, Config, Repository, CollectionStats, StatusPayload, AppSettings } from '../types';
 import { Parser } from './parser';
 import { Validator } from './validator';
 import { Exporter } from './exporter';
+import { PathManager } from './path-manager';
 
-const USER_AGENT = 'Vasler/1.0.0';
+const USER_AGENT = 'Vasler/2.0.0 (+https://github.com/xenonama/vasler)';
+const FETCH_TIMEOUT_MS = 15000;
+const TELEGRAM_CHANNELS_DEFAULT = ['mtproxy', 'proxy_mtm', 'MTProtoProxies'];
+
+interface TelegramRepo extends Repository {
+    type: 'telegram';
+    files: string[];
+}
 
 export class Collector extends EventEmitter {
-    public proxies: Map<string, Set<Proxy>>;
-    public configs: Config[];
+    public proxies: Map<string, Map<string, Proxy>>;   // protocol -> key -> proxy (content dedup)
+    public configs: Config[];                          // deduped by content
     public stats: CollectionStats;
     public outputDir: string;
-    
-    private repositories: Map<string, Repository>;
-    private isRunning: boolean = false;
-    private stopFlag: boolean = false;
-    private settings: any;
-    private repoFile: string;
 
-    constructor(outputDir: string = './proxy_output', repoFile: string = './repositories.json') {
+    private paths: PathManager;
+    private repositories: Map<string, Repository>;
+    private configKeys: Set<string>;
+    /** per-repo enabled map — false means skip during collection */
+    private enabledStatus: Record<string, boolean> = {};
+    private reposLoaded = false;
+    private isRunning = false;
+    private stopFlag = false;
+    private settings: AppSettings | null = null;
+    private repoFile: string;
+    private deadline: number | null = null;
+
+    constructor(paths: PathManager, repoFile: string) {
         super();
-        this.outputDir = outputDir;
+        this.paths = paths;
         this.repoFile = repoFile;
         this.proxies = new Map();
         this.configs = [];
-        this.stats = {
+        this.configKeys = new Set();
+        this.stats = this.freshStats();
+        this.repositories = new Map();
+        this.outputDir = paths.defaultOutputDir();
+        for (const p of ['http', 'https', 'socks4', 'socks5', 'mtproto']) this.proxies.set(p, new Map());
+    }
+
+    private freshStats(): CollectionStats {
+        return {
             totalSources: 0,
             successfulSources: 0,
             totalProxies: 0,
             totalConfigs: 0,
+            duplicatesSkipped: 0,
+            rejectedLines: 0,
             startTime: new Date(),
             portStats: new Map(),
             protocolStats: new Map()
         };
-        this.repositories = new Map();
-        ['http', 'https', 'socks4', 'socks5', 'mtproto', 'v2ray', 'unknown'].forEach(p => {
-            this.proxies.set(p, new Set());
-        });
+    }
+
+    // ================= repositories =================
+
+    private static isMetaKey(k: string): boolean {
+        return ['status', 'version', 'lastUpdated', '_comment', 'meta', 'repositories'].includes(k);
     }
 
     async loadRepositories(): Promise<void> {
+        let parsed: any = null;
         try {
-            const data = await fs.promises.readFile(this.repoFile, 'utf-8');
-            const repos = JSON.parse(data);
-            for (const [name, repo] of Object.entries(repos) as [string, Repository][]) {
-                if (repo && typeof repo === 'object' && repo.files && Array.isArray(repo.files)) {
-                    this.repositories.set(name, repo);
-                }
-            }
-            this.emit('log', {
-                message: `✅ Loaded ${this.repositories.size} repositories from ${this.repoFile}`,
-                level: 'success',
-                timestamp: new Date()
-            });
-        } catch (error) {
-            const defaultRepos = this.getDefaultRepositories();
-            for (const [name, repo] of Object.entries(defaultRepos) as [string, Repository][]) {
-                this.repositories.set(name, repo);
-            }
-            await fs.promises.writeFile(this.repoFile, JSON.stringify(defaultRepos, null, 2));
-            this.emit('log', {
-                message: `📁 Created default repositories file: ${this.repoFile}`,
-                level: 'info',
-                timestamp: new Date()
-            });
-        }
-    }
-
-    private getDefaultRepositories(): Record<string, Repository> {
-        return {
-            "fvyrf/fresh-proxy-list": {
-                "type": "proxy_list",
-                "files": [
-                    "https://raw.githubusercontent.com/fyvri/fresh-proxy-list/archive/storage/classic/http.txt",
-                    "https://raw.githubusercontent.com/fyvri/fresh-proxy-list/archive/storage/classic/https.txt",
-                    "https://raw.githubusercontent.com/fyvri/fresh-proxy-list/archive/storage/classic/socks4.txt",
-                    "https://raw.githubusercontent.com/fyvri/fresh-proxy-list/archive/storage/classic/socks5.txt"
-                ]
-            },
-            "SoliSpirit/mtproto": {
-                "type": "mtproto",
-                "files": [
-                    "https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt"
-                ]
-            },
-            "Grim1313/mtproto-for-telegram": {
-                "type": "mtproto",
-                "files": [
-                    "https://raw.githubusercontent.com/Grim1313/mtproto-for-telegram/master/all_proxies.txt"
-                ]
-            },
-            "barry-far/V2ray-Config": {
-                "type": "v2ray",
-                "files": [
-                    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/All_Configs_Sub.txt"
-                ]
-            },
-            "mahdibland/V2RayAggregator": {
-                "type": "v2ray",
-                "files": [
-                    "https://raw.githubusercontent.com/mahdibland/ShadowsocksAggregator/master/Eternity"
-                ]
-            }
-        };
-    }
-
-    async start(settings: any): Promise<void> {
-        this.isRunning = true;
-        this.stopFlag = false;
-        this.stats.startTime = new Date();
-        this.settings = settings;
-
-        // ارسال وضعیت شروع
-        this.emit('status', {
-            message: '🚀 Initializing collection...',
-            status: 'collecting',
-            proxiesFound: 0,
-            configsFound: 0
-        });
-
-        const protocols: string[] = settings.protocols || [];
-        let filteredRepositories = this.repositories;
-
-        if (protocols.length > 0) {
-            const allowedTypes: string[] = [];
-            if (protocols.some((p: string) => ['vless', 'vmess', 'trojan', 'shadowsocks', 'v2ray'].includes(p))) {
-                allowedTypes.push('v2ray');
-            }
-            if (protocols.some((p: string) => ['mtproto'].includes(p))) {
-                allowedTypes.push('mtproto');
-            }
-            if (protocols.some((p: string) => ['http', 'https', 'socks4', 'socks5'].includes(p))) {
-                allowedTypes.push('proxy_list');
-            }
-            if (allowedTypes.length === 0) {
-                allowedTypes.push('v2ray', 'mtproto', 'proxy_list');
-            }
-
-            const filtered = new Map<string, Repository>();
-            for (const [name, repo] of this.repositories) {
-                const repoType = Array.isArray(repo.type) ? repo.type : [repo.type];
-                if (repoType.some((t: string) => allowedTypes.includes(t))) {
-                    filtered.set(name, repo);
-                }
-            }
-            filteredRepositories = filtered;
-            this.emit('log', {
-                message: `🔍 Filtered to ${filtered.size} repositories based on protocols: ${allowedTypes.join(', ')}`,
-                level: 'debug',
-                timestamp: new Date()
-            });
+            const raw = await fs.promises.readFile(this.repoFile, 'utf-8');
+            parsed = JSON.parse(raw);
+        } catch {
+            parsed = null; // missing or corrupt → seed defaults
         }
 
-        const parser = new Parser(settings);
-        const validator = new Validator(settings);
-        const exporter = new Exporter(this.outputDir);
-
-        let completed = 0;
-        const total = filteredRepositories.size;
-
-        // ارسال وضعیت اولیه
-        this.emit('status', {
-            message: `📊 Processing ${total} repositories...`,
-            current: 0,
-            total: total,
-            proxiesFound: 0,
-            configsFound: 0,
-            currentRepo: '',
-            status: 'collecting'
-        });
-
-        for (const [name, repo] of filteredRepositories) {
-            if (this.stopFlag) break;
-            completed++;
-
-            // ارسال وضعیت مخزن فعلی
-            this.emit('status', {
-                message: `📥 Processing: ${name}`,
-                current: completed,
-                total: total,
-                proxiesFound: this.stats.totalProxies,
-                configsFound: this.stats.totalConfigs,
-                currentRepo: name,
-                status: 'downloading'
-            });
-
-            this.emit('log', {
-                message: `📥 Processing repository: ${name} (${completed}/${total})`,
-                level: 'info',
-                timestamp: new Date()
-            });
-
-            await new Promise(resolve => setImmediate(resolve));
-
-            const files = repo.files || [];
-            if (!Array.isArray(files)) {
-                this.emit('log', {
-                    message: `⚠️ Repository "${name}" has invalid files format. Skipping.`,
-                    level: 'warning',
-                    timestamp: new Date()
-                });
-                continue;
-            }
-
-            let fileIndex = 0;
-            for (const fileUrl of files) {
-                if (this.stopFlag) break;
-                fileIndex++;
-
-                const fileName = fileUrl.split('/').pop() || fileUrl;
-
-                // ارسال وضعیت دانلود
-                this.emit('status', {
-                    message: `📥 Downloading: ${fileName}`,
-                    current: completed,
-                    total: total,
-                    proxiesFound: this.stats.totalProxies,
-                    configsFound: this.stats.totalConfigs,
-                    currentRepo: name,
-                    status: 'downloading'
-                });
-
-                this.emit('log', {
-                    message: `  📥 Downloading: ${fileName}`,
-                    level: 'debug',
-                    timestamp: new Date()
-                });
-
-                await new Promise(resolve => setImmediate(resolve));
-
-                try {
-                    const content = await this.fetchUrl(fileUrl);
-                    if (!content) {
-                        this.emit('log', {
-                            message: `  ❌ Failed to fetch: ${fileUrl}`,
-                            level: 'error',
-                            timestamp: new Date()
-                        });
-                        continue;
-                    }
-
-                    this.emit('log', {
-                        message: `  ✅ Downloaded: ${fileName} (${content.length} bytes)`,
-                        level: 'debug',
-                        timestamp: new Date()
-                    });
-
-                    // ارسال وضعیت پارس
-                    this.emit('status', {
-                        message: `🔍 Parsing: ${fileName}`,
-                        current: completed,
-                        total: total,
-                        proxiesFound: this.stats.totalProxies,
-                        configsFound: this.stats.totalConfigs,
-                        currentRepo: name,
-                        status: 'processing'
-                    });
-
-                    const repoType = Array.isArray(repo.type) ? repo.type[0] : repo.type;
-                    const result = parser.parse(content, name, repoType || 'proxy_list');
-
-                    let proxyCount = 0;
-                    for (const proxy of result.proxies) {
-                        let protocol = proxy.protocol;
-                        if (protocol === 'unknown') {
-                            protocol = 'http';
-                            proxy.protocol = 'http';
-                        }
-
-                        if (settings.ports && settings.ports.length > 0) {
-                            if (!settings.ports.includes(proxy.port)) continue;
-                        }
-                        if (settings.protocols && settings.protocols.length > 0) {
-                            if (!settings.protocols.includes(protocol)) continue;
-                        }
-
-                        const key = protocol;
-                        this.proxies.get(key)?.add(proxy);
-                        this.stats.totalProxies++;
-                        proxyCount++;
-                        this.stats.protocolStats.set(key, (this.stats.protocolStats.get(key) || 0) + 1);
-                        if (proxy.port) {
-                            this.stats.portStats.set(proxy.port, (this.stats.portStats.get(proxy.port) || 0) + 1);
-                        }
-                    }
-
-                    let configCount = 0;
-                    const v2rayProtocols = ['vmess', 'vless', 'trojan', 'shadowsocks'];
-                    for (const config of result.configs) {
-                        if (settings.protocols && settings.protocols.length > 0) {
-                            const isV2RaySelected = settings.protocols.includes('v2ray');
-                            const isV2RayConfig = v2rayProtocols.includes(config.protocol);
-                            if (isV2RaySelected && isV2RayConfig) {
-                                // قبول
-                            } else if (!settings.protocols.includes(config.protocol)) {
-                                continue;
-                            }
-                        }
-                        this.configs.push(config);
-                        this.stats.totalConfigs++;
-                        configCount++;
-                    }
-
-                    // آپدیت وضعیت بعد از هر فایل
-                    this.emit('status', {
-                        message: `✅ ${fileName} done (${proxyCount} proxies, ${configCount} configs)`,
-                        current: completed,
-                        total: total,
-                        proxiesFound: this.stats.totalProxies,
-                        configsFound: this.stats.totalConfigs,
-                        currentRepo: name,
-                        status: 'processing'
-                    });
-
-                    this.emit('log', {
-                        message: `  ✅ ${fileName}: ${proxyCount} proxies, ${configCount} configs`,
-                        level: 'success',
-                        timestamp: new Date()
-                    });
-
-                } catch (error: any) {
-                    this.emit('log', {
-                        message: `  ❌ Error: ${error.message}`,
-                        level: 'error',
-                        timestamp: new Date()
-                    });
-                }
-            }
-            this.stats.successfulSources++;
-        }
-
-        if (this.stopFlag) {
-            this.emit('log', { message: '⏹️ Stopped by user', level: 'warning', timestamp: new Date() });
-            this.emit('status', {
-                message: '⏹️ Stopped by user',
-                status: 'error'
-            });
-            this.isRunning = false;
+        if (parsed === null) {
+            const defaults = Collector.getDefaultRepositories();
+            for (const [name, repo] of Object.entries(defaults)) this.repositories.set(name, repo as Repository);
+            await this.saveRepositories().catch(() => {});
+            this.log('📁 Created default repository list', 'info');
+            this.reposLoaded = true;
             return;
         }
 
-        const allProxies = this.getAllProxies();
-
-        if (settings.verifyLiveness && allProxies.length > 0) {
-            this.emit('status', {
-                message: '🔍 Verifying proxy liveness...',
-                status: 'processing',
-                proxiesFound: this.stats.totalProxies,
-                configsFound: this.stats.totalConfigs
-            });
-            this.emit('log', { message: '🔍 Verifying proxy liveness...', level: 'info', timestamp: new Date() });
-            await validator.verifyAll(allProxies);
-        }
-
-        this.emit('status', {
-            message: '📤 Exporting results...',
-            status: 'processing',
-            proxiesFound: this.stats.totalProxies,
-            configsFound: this.stats.totalConfigs
-        });
-        this.emit('log', { message: '📤 Exporting results...', level: 'info', timestamp: new Date() });
-        
-        this.stats.endTime = new Date();
-        await exporter.exportAll(allProxies, this.configs, this.stats, settings);
-
-        if (settings.speedTest && allProxies.length > 0) {
-            this.emit('status', {
-                message: '🚀 Running speed test...',
-                status: 'processing',
-                proxiesFound: this.stats.totalProxies,
-                configsFound: this.stats.totalConfigs
-            });
-            this.emit('log', { message: '🚀 Running speed test on top 100 proxies...', level: 'info', timestamp: new Date() });
-            const fastest = await this.speedTest(allProxies.slice(0, 100), 10);
-            this.emit('log', { message: `🏆 Fastest 10 proxies:`, level: 'success', timestamp: new Date() });
-            fastest.forEach((p, i) => {
-                this.emit('log', {
-                    message: `  ${i+1}. ${p.ip}:${p.port} (${p.protocol}) - ${p.latency.toFixed(1)}ms`,
-                    level: 'success',
-                    timestamp: new Date()
-                });
-            });
-        }
-
-        this.isRunning = false;
-        
-        // وضعیت نهایی
-        this.emit('status', {
-            message: `✅ Done! Found ${this.stats.totalProxies} proxies and ${this.stats.totalConfigs} configs`,
-            current: total,
-            total: total,
-            proxiesFound: this.stats.totalProxies,
-            configsFound: this.stats.totalConfigs,
-            currentRepo: '',
-            status: 'done'
-        });
-
-        this.emit('complete', this.stats);
-        this.emit('log', {
-            message: `✅ Done! Found ${this.stats.totalProxies} proxies and ${this.stats.totalConfigs} configs`,
-            level: 'success',
-            timestamp: new Date()
-        });
-    }
-
-    private async speedTest(proxies: Proxy[], count: number = 10): Promise<Proxy[]> {
-        const results: {proxy: Proxy, latency: number}[] = [];
-        for (const proxy of proxies) {
-            if (proxy.rawLink) continue;
-            try {
-                const start = Date.now();
-                const socket = await this.connectWithTimeout(proxy.ip, proxy.port, 2000);
-                socket.destroy();
-                const latency = Date.now() - start;
-                results.push({proxy, latency});
-            } catch {}
-        }
-        results.sort((a, b) => a.latency - b.latency);
-        const fastest = results.slice(0, count);
-        fastest.forEach(({proxy, latency}) => { proxy.latency = latency; });
-        return fastest.map(r => r.proxy);
-    }
-
-    private connectWithTimeout(host: string, port: number, timeout: number): Promise<any> {
-        return new Promise((resolve, reject) => {
-            const net = require('net');
-            const socket = new net.Socket();
-            const timer = setTimeout(() => { socket.destroy(); reject(new Error('Timeout')); }, timeout);
-            socket.connect(port, host, () => { clearTimeout(timer); resolve(socket); });
-            socket.on('error', (err: any) => { clearTimeout(timer); reject(err); });
-        });
-    }
-
-    private getAllProxies(): Proxy[] {
-        const all: Proxy[] = [];
-        for (const set of this.proxies.values()) {
-            for (const proxy of set) {
-                all.push(proxy);
+        // File readable — accept it even if the user deleted every repo (no data-resurrection)
+        const repos = parsed.repositories && typeof parsed.repositories === 'object' ? parsed.repositories : parsed;
+        let count = 0;
+        for (const [name, repo] of Object.entries(repos)) {
+            if (Collector.isMetaKey(name)) continue;
+            const r = repo as Repository;
+            if (r && typeof r === 'object' && Array.isArray(r.files) && r.files.length) {
+                this.repositories.set(name, r);
+                count++;
             }
         }
-        return all;
+        // restore enabled/disabled state
+        this.enabledStatus = {};
+        if (parsed.status && typeof parsed.status === 'object') {
+            for (const [k, v] of Object.entries(parsed.status)) {
+                if (typeof v === 'boolean') this.enabledStatus[k] = v;
+            }
+        }
+        this.log(`✅ Loaded ${count} repositories (${Object.values(this.enabledStatus).filter(v => v === false).length} disabled)`, 'success');
+        this.reposLoaded = true;
     }
 
-    private async fetchUrl(url: string): Promise<string | null> {
-        try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 15000);
-            
-            const response = await fetch(url, {
-                headers: { 'User-Agent': USER_AGENT },
-                signal: controller.signal
-            });
-            
-            clearTimeout(timeoutId);
-            if (!response.ok) return null;
-            return await response.text();
-        } catch (error) {
-            if (error instanceof Error && error.name === 'AbortError') {
-                console.log(`⏱️ Timeout: ${url}`);
-            }
-            return null;
-        }
+    static getDefaultRepositories(): Record<string, Repository | TelegramRepo> {
+        return {
+            'fvyrf/fresh-proxy-list': {
+                type: 'proxy_list',
+                files: [
+                    'https://raw.githubusercontent.com/fyvri/fresh-proxy-list/archive/storage/classic/http.txt',
+                    'https://raw.githubusercontent.com/fyvri/fresh-proxy-list/archive/storage/classic/https.txt',
+                    'https://raw.githubusercontent.com/fyvri/fresh-proxy-list/archive/storage/classic/socks4.txt',
+                    'https://raw.githubusercontent.com/fyvri/fresh-proxy-list/archive/storage/classic/socks5.txt'
+                ]
+            },
+            'SoliSpirit/mtproto': { type: 'mtproto', files: ['https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt'] },
+            'Grim1313/mtproto-for-telegram': { type: 'mtproto', files: ['https://raw.githubusercontent.com/Grim1313/mtproto-for-telegram/master/all_proxies.txt'] },
+            'barry-far/V2ray-Config': { type: 'v2ray', files: ['https://raw.githubusercontent.com/barry-far/V2ray-config/main/All_Configs_Sub.txt'] },
+            'mahdibland/V2RayAggregator': { type: 'v2ray', files: ['https://raw.githubusercontent.com/mahdibland/ShadowsocksAggregator/master/Eternity'] },
+            'telegram-channels': {
+                type: 'telegram',
+                files: TELEGRAM_CHANNELS_DEFAULT
+            } as TelegramRepo
+        };
     }
 
     getRepositories(): Map<string, Repository> { return this.repositories; }
+
+    /** Memory-only status sync (main IPC keeps this fresh); persisted on next save */
+    applyStatusMap(status: Record<string, boolean>): void {
+        if (!status || typeof status !== 'object') return;
+        for (const [k, v] of Object.entries(status)) {
+            if (typeof v === 'boolean') this.enabledStatus[k] = v;
+        }
+    }
+
+    getEnabledStatus(): Record<string, boolean> {
+        const out: Record<string, boolean> = {};
+        // only entries for repos that still exist — prunes deleted-repo leftovers
+        for (const name of this.repositories.keys()) {
+            out[name] = this.enabledStatus[name] !== false;
+        }
+        return out;
+    }
+
+    isRepoEnabled(name: string): boolean {
+        return this.enabledStatus[name] !== false;
+    }
 
     async addRepository(name: string, repo: Repository): Promise<void> {
         this.repositories.set(name, repo);
@@ -477,20 +162,398 @@ export class Collector extends EventEmitter {
         await this.saveRepositories();
     }
 
-    private async saveRepositories(): Promise<void> {
-        const obj: Record<string, Repository> = {};
-        for (const [name, repo] of this.repositories) {
-            obj[name] = repo;
+    async saveRepositories(): Promise<void> {
+        const reposObj: Record<string, Repository> = {};
+        for (const [name, repo] of this.repositories) reposObj[name] = repo;
+        await fs.promises.writeFile(this.repoFile, JSON.stringify({
+            repositories: reposObj,
+            status: this.getEnabledStatus()
+        }, null, 2));
+    }
+
+    // ================= collection =================
+
+    async start(settings: AppSettings): Promise<void> {
+        if (this.isRunning) throw new Error('Collection already running');
+        this.isRunning = true;
+        this.stopFlag = false;
+        this.settings = settings;
+
+        // GUARANTEE state cleanup on ANY exit path — a throw mid-run must never
+        // leave isRunning=true (that is what permanently locked the Start button)
+        try {
+            await this.runCollection(settings);
+        } finally {
+            this.isRunning = false;
+            this.deadline = null;
         }
-        await fs.promises.writeFile(this.repoFile, JSON.stringify(obj, null, 2));
+    }
+
+    private async runCollection(settings: AppSettings): Promise<void> {
+        // full reset per run
+        this.proxies.forEach(m => m.clear());
+        this.configs = [];
+        this.configKeys.clear();
+        this.stats = this.freshStats();
+
+        // Feature: time range — hard deadline
+        this.deadline = settings.maxRunMinutes > 0 ? Date.now() + settings.maxRunMinutes * 60_000 : null;
+
+        this.emitStatus('🚀 Initializing collection…', 'collecting', { startedAt: Date.now() });
+
+        const typeFiltered = this.filterRepositories(settings.protocols || []);
+
+        // Feature fix: honour per-repo enable/disable toggles
+        const filtered = new Map<string, Repository>();
+        let skippedDisabled = 0;
+        for (const [name, repo] of typeFiltered) {
+            if (!this.isRepoEnabled(name)) { skippedDisabled++; continue; }
+            filtered.set(name, repo);
+        }
+        if (skippedDisabled > 0) {
+            this.log(`⏭️ Skipping ${skippedDisabled} disabled repositor${skippedDisabled === 1 ? 'y' : 'ies'}`, 'info');
+        }
+        // Nothing to do — stop here instead of "exporting" an empty run
+        if (filtered.size === 0) {
+            const why = this.repositories.size === 0
+                ? 'No repositories configured. Add or sync some in the Repositories tab.'
+                : 'All repositories are disabled or filtered out by protocol selection.';
+            this.emitStatus(`⚠️ ${why}`, 'error');
+            this.log(`⚠️ ${why}`, 'warning');
+            return;
+        }
+
+        this.stats.totalSources = filtered.size;
+        const parser = new Parser(settings);
+        const validator = new Validator(settings);
+        const exporter = new Exporter(this.paths, this.outputDir);
+
+        let done = 0;
+        let stopped = false;
+        for (const [name, repo] of filtered) {
+            if (this.stopFlag || this.timedOut()) { stopped = true; break; }
+            done++;
+            this.emitStatus(`📥 ${name}`, 'downloading', { current: done, total: filtered.size, currentRepo: name });
+            this.log(`📥 (${done}/${filtered.size}) ${name}`, 'info');
+
+            try {
+                let contents: { label: string; text: string }[] = [];
+                if (String(repo.type) === 'telegram') {
+                    contents = await this.fetchTelegram(repo as TelegramRepo, name);
+                } else {
+                    contents = [];
+                    for (const url of repo.files || []) {
+                        if (this.stopFlag || this.timedOut()) { stopped = true; break; }
+                        const text = await this.fetchUrl(url);
+                        if (text) contents.push({ label: url.split('/').pop() || url, text });
+                        else this.log(`  ❌ Fetch failed: ${url}`, 'error');
+                        await this.yield(); // keep UI responsive
+                    }
+                }
+
+                let srcProxies = 0, srcConfigs = 0, rejected = 0;
+                for (const { text } of contents) {
+                    if (this.stopFlag || this.timedOut()) { stopped = true; break; }
+                    const result = parser.parse(text, name);
+                    rejected += result.rejected;
+                    for (const p of result.proxies) { if (this.addProxy(p, settings)) srcProxies++; else this.stats.duplicatesSkipped++; }
+                    let hitGlobalLimit = false;
+                    for (const c of result.configs) {
+                        if (this.stats.totalConfigs >= (settings.maxTotalConfigs || Infinity)) { hitGlobalLimit = true; break; }
+                        if (srcConfigs >= (settings.maxConfigsPerSource || Infinity)) break;
+                        if (this.addConfig(c)) srcConfigs++; else this.stats.duplicatesSkipped++;
+                    }
+                    if (hitGlobalLimit) {
+                        this.log(`📦 Global config limit reached (${settings.maxTotalConfigs}) — stopping collection`, 'warning');
+                        stopped = true;
+                        break;
+                    }
+                    this.emitStatus(`🔍 Parsing…`, 'processing', { current: done, total: filtered.size, currentRepo: name });
+                    await this.yield();
+                }
+
+                if (contents.length) this.stats.successfulSources++;
+                this.stats.rejectedLines += rejected;
+                this.log(`  ✅ ${name}: +${srcProxies} proxies, +${srcConfigs} configs` +
+                    (rejected ? `, ${rejected} invalid lines skipped` : ''), srcProxies + srcConfigs > 0 ? 'success' : 'debug');
+                this.emitStatus(`✅ ${name}`, 'processing', { current: done, total: filtered.size });
+            } catch (err: any) {
+                this.log(`  ❌ ${name}: ${err.message}`, 'error');
+            }
+            await this.yield();
+        }
+
+        // Stop / timeout paths still deliver results collected so far
+        if (stopped) {
+            const reason = this.stopFlag ? '⏹️ Stopped by user' : `⏱️ Time range reached (${settings.maxRunMinutes} min)`;
+            this.log(`${reason} — finalizing with partial results`, 'warning');
+        }
+
+        const allProxies = this.getAllProxies();
+
+        if (settings.verifyLiveness && allProxies.some(p => !p.rawLink)) {
+            this.emitStatus('🔍 Verifying liveness…', 'verifying');
+            this.log('🔍 Verifying proxy liveness…', 'info');
+            await validator.verifyAll(allProxies, (d, t) => {
+                this.emitStatus(`🔍 Liveness ${d}/${t}`, 'verifying', { current: d, total: t });
+            });
+        }
+
+        this.emitStatus('📤 Exporting…', 'exporting');
+        this.log('📤 Exporting results…', 'info');
+        this.stats.endTime = new Date();
+        const written = await exporter.exportAll(allProxies, this.configs, this.stats, settings);
+        this.log(`📁 Wrote ${written.length} output files to ${this.outputDir}`, 'success');
+
+        if (!stopped && settings.speedTest) {
+            this.emitStatus('🚀 Speed test…', 'speedtest');
+            const fastest = await this.speedTest(allProxies.filter(p => !p.rawLink).slice(0, 100), 10);
+            fastest.forEach((p, i) =>
+                this.log(`  🏆 ${i + 1}. ${p.ip}:${p.port} — ${p.latency.toFixed(1)}ms`, 'success'));
+        }
+
+        this.emitStatus(
+            `${stopped ? '⏹️ Finished (partial)' : '✅ Done!'} ${this.stats.totalProxies} proxies · ${this.stats.totalConfigs} configs · ${this.stats.duplicatesSkipped} duplicates skipped`,
+            stopped ? 'error' : 'done',
+            { current: filtered.size, total: filtered.size }
+        );
+        // ALWAYS fire complete so renderer/tray reset even after Stop/timeout
+        this.emit('complete', this.stats);
     }
 
     stop(): void {
         this.stopFlag = true;
-        this.emit('log', { message: '⏹️ Stopping... Please wait', level: 'warning', timestamp: new Date() });
+        this.emitStatus('⏹️ Stopping…', 'error');
+        this.log('⏹️ Stop requested…', 'warning');
+    }
+
+    get running(): boolean { return this.isRunning; }
+
+    // ================= internals =================
+
+    private timedOut(): boolean {
+        return this.deadline !== null && Date.now() > this.deadline;
+    }
+
+    private yield(): Promise<void> {
+        return new Promise(r => setImmediate(r));
+    }
+
+    private filterRepositories(protocols: string[]): Map<string, Repository> {
+        if (!protocols.length) return this.repositories;
+        const allowed = new Set<string>();
+        if (protocols.some(p => ['vless', 'vmess', 'trojan', 'shadowsocks', 'v2ray'].includes(p))) {
+            allowed.add('v2ray');
+            allowed.add('telegram');   // telegram channels also carry vless/vmess/trojan posts
+        }
+        if (protocols.includes('mtproto')) { allowed.add('mtproto'); allowed.add('telegram'); }
+        if (protocols.some(p => ['http', 'https', 'socks4', 'socks5'].includes(p))) allowed.add('proxy_list');
+        if (!allowed.size) ['v2ray', 'mtproto', 'telegram', 'proxy_list'].forEach(t => allowed.add(t));
+
+        const out = new Map<string, Repository>();
+        for (const [name, repo] of this.repositories) {
+            const types = Array.isArray(repo.type) ? repo.type : [repo.type];
+            if ((types as string[]).some(t => allowed.has(t))) out.set(name, repo);
+        }
+        return out;
+    }
+
+    /** content-level dedupe for proxies */
+    private addProxy(p: Proxy, settings: AppSettings): boolean {
+        let protocol = p.protocol === 'unknown' ? 'http' : p.protocol;
+        p.protocol = protocol;
+        if (settings.protocols?.length && !settings.protocols.includes(protocol)) return false;
+        if (settings.ports?.length && !settings.ports.includes(p.port)) return false;
+
+        const key = `${protocol}|${p.rawLink ? crypto.createHash('sha1').update(p.rawLink).digest('hex') : p.ip + ':' + p.port}`;
+        const bucket = this.proxies.get(protocol) || new Map<string, Proxy>();
+        if (bucket.has(key)) return false;
+        bucket.set(key, p);
+        this.proxies.set(protocol, bucket);
+
+        this.stats.totalProxies++;
+        this.stats.protocolStats.set(protocol, (this.stats.protocolStats.get(protocol) || 0) + 1);
+        if (p.port) this.stats.portStats.set(p.port, (this.stats.portStats.get(p.port) || 0) + 1);
+        return true;
+    }
+
+    /** content-level dedupe for configs */
+    private addConfig(c: Config): boolean {
+        const key = c.dedupeKey || `${c.protocol}|${c.raw}`;
+        if (this.configKeys.has(key)) return false;
+        this.configKeys.add(key);
+        this.configs.push(c);
+        this.stats.totalConfigs++;
+        return true;
+    }
+
+    /**
+     * Feature: Telegram collector — reads PUBLIC channel web previews through an
+     * ordered mirror chain ("Google view" style): live t.me → reader-view mirror →
+     * Wayback snapshot → legacy Google cache. First mirror yielding links wins.
+     */
+    private async fetchTelegram(repo: TelegramRepo, sourceName: string): Promise<{ label: string; text: string }[]> {
+        const channels = (repo.files?.length ? repo.files : TELEGRAM_CHANNELS_DEFAULT).slice(0, 25);
+        const out: { label: string; text: string }[] = [];
+        let preferredLabel: string | null = null; // mirror that worked — try first for the rest of the run
+
+        for (let i = 0; i < channels.length; i++) {
+            if (this.stopFlag || this.timedOut()) break;
+            const ch = sanitizeChannel(channels[i]);
+            if (!ch) continue;
+
+            this.emitStatus(`📡 Telegram ${i + 1}/${channels.length}: @${ch}`, 'downloading', { currentRepo: sourceName });
+
+            const mirrors = [...buildTelegramMirrors(ch)];
+            // dynamic Wayback snapshot slot (after live view)
+            const archive = await waybackSnapshotUrl(`https://t.me/s/${ch}`);
+            if (archive) mirrors.splice(1, 0, archive);
+            // promote previously-successful mirror
+            if (preferredLabel) {
+                const idx = mirrors.findIndex(m => m.label === preferredLabel);
+                if (idx > 0) mirrors.unshift(...mirrors.splice(idx, 1));
+            }
+
+            let got = false;
+            for (const m of mirrors) {
+                const text = await this.fetchUrl(m.url, true);
+                if (text && text.length > 120) {
+                    const extracted = extractLinksFromHtml(text);
+                    if (extracted.length) {
+                        out.push({ label: `tg:@${ch}`, text: extracted.join('\n') });
+                        // visible without Debug filter — users must see the mirror that worked
+                        this.log(`  📡 @${ch}: ${extracted.length} links via ${m.label}`, 'success');
+                        preferredLabel = m.label;
+                        got = true;
+                        break;
+                    }
+                }
+            }
+            if (!got) this.log(`  ⚠️ @${ch}: unreachable on every mirror (${mirrors.length} tried, private/blocked?)`, 'warning');
+            this.yield();
+        }
+        return out;
+    }
+
+    private getAllProxies(): Proxy[] {
+        const all: Proxy[] = [];
+        for (const m of this.proxies.values()) for (const p of m.values()) all.push(p);
+        return all;
+    }
+
+    private async speedTest(proxies: Proxy[], count: number): Promise<Proxy[]> {
+        const results: { p: Proxy; ms: number }[] = [];
+        const net = require('net') as typeof import('net');
+        for (const proxy of proxies) {
+            if (this.stopFlag) break;
+            try {
+                const start = Date.now();
+                await new Promise<void>((resolve, reject) => {
+                    const s = new net.Socket();
+                    const t = setTimeout(() => { s.destroy(); reject(new Error('timeout')); }, 2000);
+                    s.once('error', () => { clearTimeout(t); s.destroy(); reject(new Error()); });
+                    s.connect(proxy.port, proxy.ip, () => { clearTimeout(t); s.destroy(); resolve(); });
+                });
+                results.push({ p: proxy, ms: Date.now() - start });
+            } catch { /* dead */ }
+        }
+        results.sort((a, b) => a.ms - b.ms);
+        return results.slice(0, count).map(({ p, ms }) => { p.latency = ms; return p; });
+    }
+
+    private async fetchUrl(url: string, html = false): Promise<string | null> {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+        try {
+            const res = await fetch(url, {
+                headers: {
+                    'User-Agent': USER_AGENT,
+                    ...(html ? { Accept: 'text/html,application/xhtml+xml' } : {})
+                },
+                signal: controller.signal
+            });
+            if (!res.ok) return null;
+            return await res.text();
+        } catch {
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    private emitStatus(message: string, status: StatusPayload['status'], extra: Partial<StatusPayload> = {}): void {
         this.emit('status', {
-            message: '⏹️ Stopping collection...',
-            status: 'error'
+            message,
+            status,
+            phase: status,
+            proxiesFound: this.stats.totalProxies,
+            configsFound: this.stats.totalConfigs,
+            ...extra
         });
+    }
+
+    private log(message: string, level: 'info' | 'success' | 'error' | 'warning' | 'debug'): void {
+        this.emit('log', { message, level, timestamp: new Date() });
+    }
+}
+
+/** Pull proxy/config links out of an HTML page (Telegram web preview / mirrors). */
+export function extractLinksFromHtml(html: string): string[] {
+    const found = new Set<string>();
+    const patterns = [
+        /(?:https?:\/\/t\.me\/proxy\?|tg:\/\/proxy\?)[^\s"'<>]+/gi,
+        /\b(vmess|vless|trojan|ss|ssr):\/\/[A-Za-z0-9+/=_?@:#&%.\-]+/gi
+    ];
+    // decode common HTML entities that break base64 payloads
+    const text = html.replace(/&amp;/g, '&').replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)));
+    for (const re of patterns) {
+        const matches = text.match(re);
+        if (matches) for (const m of matches) found.add(m.replace(/[.,;)\]]+$/, ''));
+    }
+    return Array.from(found);
+}
+
+/**
+ * Public for testing: ordered mirror candidates ("view from outside") used to
+ * read a public Telegram channel when t.me is unreachable locally.
+ * A working mirror gets promoted to first place for the rest of the run.
+ */
+export function buildTelegramMirrors(channel: string): { url: string; label: string }[] {
+    const ch = sanitizeChannel(channel);
+    if (!ch) return [];
+    const target = `https://t.me/s/${ch}`;
+    const enc = encodeURIComponent(target);
+    return [
+        { url: target, label: 't.me live view' },
+        { url: `https://r.jina.ai/${target}`, label: 'reader-view mirror' },
+        { url: `https://api.allorigins.win/raw?url=${enc}`, label: 'allorigins proxy view' },
+        { url: `https://corsproxy.io/?${enc}`, label: 'corsproxy view' },
+        { url: `https://api.codetabs.com/v1/proxy?quest=${enc}`, label: 'codetabs proxy view' },
+        { url: `https://webcache.googleusercontent.com/search?q=cache:t.me/s/${ch}`, label: 'google cache view' }
+    ];
+}
+
+export function sanitizeChannel(raw: string): string {
+    let ch = String(raw || '').trim().replace(/^@/, '')
+        .replace(/^https?:\/\/t\.me\//i, '').replace(/^s\//i, '');
+    return /^[A-Za-z0-9_]{3,64}$/.test(ch) ? ch : '';
+}
+
+/** Latest Wayback Machine snapshot for a target URL, if any */
+async function waybackSnapshotUrl(target: string): Promise<{ url: string; label: string } | null> {
+    try {
+        const api = `https://archive.org/wayback/available?url=${encodeURIComponent(target)}`;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        const res = await fetch(api, { signal: ctrl.signal });
+        clearTimeout(timer);
+        if (!res.ok) return null;
+        const j: any = await res.json();
+        const snap = j?.archived_snapshots?.closest;
+        if (!snap?.url || snap.available === false) return null;
+        const url = snap.url.startsWith('http') ? snap.url : `https:${snap.url}`;
+        return { url, label: 'web-archive snapshot' };
+    } catch {
+        return null;
     }
 }
