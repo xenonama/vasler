@@ -238,7 +238,7 @@ function updateTrayMenu(): void {
     if (!tray) return;
     const visible = mainWindow?.isVisible() ?? false;
     tray.setContextMenu(Menu.buildFromTemplate([
-        { label: '🚀 Vasler v2.0.0', enabled: false },
+        { label: '🚀 Vasler v2.1.1', enabled: false },
         { type: 'separator' },
         { label: visible ? '🔽 Hide' : '🔼 Show', click: toggleMainWindow },
         { label: '⏹️ Stop Collection', enabled: collector?.running ?? false, click: () => collector?.stop() },
@@ -277,7 +277,7 @@ function applyTrayState(): void {
 function showAbout(): void {
     dialog.showMessageBox(mainWindow!, {
         type: 'info', title: 'About Vasler',
-        message: 'Vasler v2.0.0\nProfessional Proxy & Config Collector',
+        message: 'Vasler v2.1.1\nProfessional Proxy & Config Collector',
         detail: 'Electron • TypeScript • contextIsolation'
     });
 }

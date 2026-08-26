@@ -27,7 +27,7 @@ const state = {
     autoSyncTimer: null
 };
 
-const CURRENT_VERSION = '2.0.0';
+const CURRENT_VERSION = '2.1.1';
 const ROW_HEIGHT = 54;
 
 // ============================================================
