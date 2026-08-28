@@ -12,7 +12,7 @@ import { AppSettings, SingleTestResult } from '../types';
 // ============================================================
 //  Core singletons
 // ============================================================
-const paths = new PathManager(app.getPath('userData'), app.getAppPath());
+const paths = new PathManager(app.getPath('userData'), app.getAppPath().includes('app.asar') ? app.getPath('userData') : app.getAppPath());
 const settingsStore = new SettingsStore(paths);
 const xrayManager = new XrayManager(paths);
 
@@ -113,7 +113,7 @@ async function pingWithXray(rawConfig: string, xrayPath: string, timeoutMs = 300
             const configObj = XrayManager.buildTestConfig(rawConfig);
             if (!configObj) { done(-1); return; }
 
-            fs.mkdirSync(paths.tempDir, { recursive: true });
+            paths.ensureDirSync(paths.tempDir);
             configFile = path.join(paths.tempDir, `ping_${Date.now()}_${Math.random().toString(36).slice(2)}.json`);
             registerTemp(configFile);
             fs.writeFileSync(configFile, JSON.stringify(configObj));
@@ -187,7 +187,7 @@ async function testSingleConfig(raw: string, deep = false): Promise<SingleTestRe
     if (!cfg) { result.detail = 'Malformed config link'; return result; }
 
     const ok = await new Promise<boolean>((resolve) => {
-        fs.mkdirSync(paths.tempDir, { recursive: true });
+        paths.ensureDirSync(paths.tempDir);
         const file = path.join(paths.tempDir, `single_${Date.now()}.json`);
         registerTemp(file);
         try { fs.writeFileSync(file, JSON.stringify(cfg)); } catch { resolve(false); return; }
@@ -299,7 +299,11 @@ function ensureCollector(outputDir?: string): Collector {
     }
     // keep output dir in sync with Settings, but never yank it mid-run
     if (outputDir && !collector.running) {
-        collector.outputDir = paths.resolveOutput(outputDir);
+        let resolved = paths.resolveOutput(outputDir);
+        // Final guard: if somehow still inside app.asar, force default
+        if (resolved.includes('app.asar')) resolved = paths.defaultOutputDir();
+        try { paths.ensureDirSync(resolved); } catch { resolved = paths.defaultOutputDir(); try { paths.ensureDirSync(resolved); } catch {} }
+        collector.outputDir = resolved;
     }
     return collector;
 }

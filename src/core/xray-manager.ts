@@ -338,7 +338,7 @@ export class XrayManager {
     }
 
     ensureDefaultDir(): string {
-        if (!fs.existsSync(this.defaultDir)) fs.mkdirSync(this.defaultDir, { recursive: true });
+        this.paths.ensureDirSync(this.defaultDir);
         return this.defaultDir;
     }
 }

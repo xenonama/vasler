@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as path from 'path';
 import { EventEmitter } from 'events';
 import * as crypto from 'crypto';
 import { Proxy, Config, Repository, CollectionStats, StatusPayload, AppSettings } from '../types';
@@ -165,6 +166,10 @@ export class Collector extends EventEmitter {
     async saveRepositories(): Promise<void> {
         const reposObj: Record<string, Repository> = {};
         for (const [name, repo] of this.repositories) reposObj[name] = repo;
+        // Ensure parent dir exists (fresh installs have no userData dir yet)
+        try {
+            await fs.promises.mkdir(path.dirname(this.repoFile), { recursive: true });
+        } catch { /* ignore */ }
         await fs.promises.writeFile(this.repoFile, JSON.stringify({
             repositories: reposObj,
             status: this.getEnabledStatus()

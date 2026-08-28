@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as path from 'path';
 import { AppSettings } from '../types';
 import { PathManager } from './path-manager';
 
@@ -55,12 +56,37 @@ export class SettingsStore {
         for (const k of Object.keys(loaded) as (keyof AppSettings)[]) {
             if ((loaded as any)[k] === undefined || (loaded as any)[k] === null) delete (loaded as any)[k];
         }
+        // Heal stale relative outputDir (e.g. "proxy_output" or "./proxy_output" saved
+        // in dev, or an app.asar-tainted path from a previous packaged build).
+        if (typeof (loaded as any).outputDir === 'string') {
+            const od = String((loaded as any).outputDir).trim();
+            if (od && (od.includes('app.asar') || !path.isAbsolute(od))) {
+                // Relative or asar-tainted -> re-anchor or discard so defaults() wins
+                const healed = this.paths.resolveOutput(od);
+                if (healed.includes('app.asar')) {
+                    delete (loaded as any).outputDir;
+                } else {
+                    (loaded as any).outputDir = healed;
+                }
+            }
+        }
         this.cache = { ...this.defaults(), ...loaded };
         return this.cache;
     }
 
     save(settings: Partial<AppSettings>): AppSettings {
         const merged = { ...this.load(), ...settings };
+        // sanitize — heal outputDir before persisting
+        if (typeof merged.outputDir === 'string') {
+            const od = String(merged.outputDir).trim();
+            if (!od) {
+                merged.outputDir = this.paths.defaultOutputDir();
+            } else if (od.includes('app.asar') || !path.isAbsolute(od)) {
+                merged.outputDir = this.paths.resolveOutput(od);
+            } else {
+                merged.outputDir = path.normalize(od);
+            }
+        }
         // sanitize
         if (!Array.isArray(merged.protocols)) merged.protocols = [];
         if (!Array.isArray(merged.ports)) merged.ports = [];

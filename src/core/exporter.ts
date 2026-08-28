@@ -12,8 +12,27 @@ export class Exporter {
 
     constructor(paths: PathManager, outputDir: string) {
         this.paths = paths;
-        this.outputDir = outputDir;
-        if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir, { recursive: true });
+        // Defensive: heal stale relative or asar-tainted paths before touching FS.
+        let safeDir = outputDir;
+        if (!safeDir || safeDir.includes('app.asar')) {
+            safeDir = this.paths.defaultOutputDir();
+        }
+        // Extra normalize: if still relative, anchor via PathManager
+        if (!path.isAbsolute(safeDir)) {
+            safeDir = this.paths.resolveOutput(safeDir);
+        }
+        this.outputDir = safeDir;
+        try {
+            this.paths.ensureDirSync(this.outputDir);
+        } catch (err: any) {
+            // Fallback to default writable location on ENOTDIR
+            if (err?.code === 'ENOTDIR' || err?.code === 'ENOTDIR_HEALED') {
+                this.outputDir = err.fallback || this.paths.defaultOutputDir();
+                this.paths.ensureDirSync(this.outputDir);
+            } else {
+                throw err;
+            }
+        }
     }
 
     async exportAll(proxies: Proxy[], configs: Config[], stats: CollectionStats, settings: AppSettings): Promise<string[]> {
@@ -34,11 +53,11 @@ export class Exporter {
                 list.push(p);
             }
             const repoDir = path.join(this.outputDir, 'repositories');
-            fs.mkdirSync(repoDir, { recursive: true });
+            this.paths.ensureDirSync(repoDir);
             for (const [source, protoMap] of bySource) {
                 const safeName = source.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
                 const dir = path.join(repoDir, safeName);
-                fs.mkdirSync(dir, { recursive: true });
+                this.paths.ensureDirSync(dir);
                 for (const [protocol, list] of protoMap) {
                     const file = path.join(dir, `${protocol}.txt`);
                     writeAtomic(file, list.map(p => `${p.ip}:${p.port}`).join('\n'));
