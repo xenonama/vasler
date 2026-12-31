@@ -313,7 +313,7 @@ export class XrayManager {
     async resolve(savedPath?: string | null): Promise<XrayResolution> {
         const res: XrayResolution = {
             activePath: null, source: 'none', validation: null,
-            savedPath: savedPath?.trim() ? savedPath : null,
+            savedPath: savedPath && savedPath.trim() ? savedPath.trim() : null,
             autoDownloadPath: this.autoDownloadPath
         };
         const candidates: { p: string; s: XraySource }[] = [];

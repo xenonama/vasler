@@ -2,12 +2,10 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="Content-Security-Policy"
-          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="dark light">
     <meta http-equiv="Content-Security-Policy"
-          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>Vasler — Proxy Collector</title>
     <link rel="stylesheet" href="./styles.css">
 </head>
@@ -19,18 +17,7 @@
         <div class="tb-left">
             <span class="app-icon">🚀</span>
             <span class="app-title">Vasler</span>
-            <span class="app-version">v2.1.1</span>
-        </div>
-        <div class="tb-right">
-            <button id="minimizeBtn" class="title-btn" title="Minimize" aria-label="Minimize">
-                <svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5 H10" stroke="currentColor" stroke-width="1.4"/></svg>
-            </button>
-            <button id="maximizeBtn" class="title-btn" title="Maximize" aria-label="Maximize">
-                <svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.7" y="0.7" width="8.6" height="8.6" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
-            </button>
-            <button id="closeBtn" class="title-btn close" title="Close" aria-label="Close">
-                <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 1 L9 9 M9 1 L1 9" stroke="currentColor" stroke-width="1.4"/></svg>
-            </button>
+            <span class="app-version">v2.2.0</span>
         </div>
     </header>
 
@@ -98,6 +85,7 @@
                 <div class="action-row">
                     <button id="startBtn" class="primary">▶ Start Collection</button>
                     <button id="stopBtn" disabled>⏹ Stop</button>
+                    <button id="dropRepoBtn" disabled title="Cancel the repository currently being checked and continue with the next one">⏭ Drop Repo</button>
                     <button id="refreshBtn">🔄 Refresh</button>
                 </div>
             </section>
@@ -168,6 +156,7 @@
                     </div>
                 </div>
                 <div class="action-row">
+                    <button id="pingScannedDataBtn" title="Open the configs received by the scan in the Pinger tab so you can ping them">📡 Open Scanned Data in Pinger</button>
                     <button id="refreshResultsBtn">🔄 Refresh</button>
                     <button id="openResultsFolderBtn">📂 Open Folder</button>
                 </div>
@@ -179,6 +168,7 @@
                 <div class="pinger-controls">
                     <button id="pingAllBtn" class="primary">▶ Ping All</button>
                     <button id="deepScanBtn" class="warn-btn">🔥 Deep Scan</button>
+                    <button id="openScannedDataBtn" title="Reload the configs received by the scan so you can ping them">📂 Open Scanned Data</button>
                     <select id="tagFilter" title="Filter by smart tag"><option value="">🏷 All tags</option></select>
                     <button id="reviveDeadBtn">🔄 Revive Dead</button>
                     <button id="clearDeadBtn">🗑 Clear Dead</button>
@@ -246,7 +236,7 @@
                 <h2>📂 Repository Manager</h2>
                 <div class="sync-bar">
                     <span id="syncStatus" class="muted">Last sync: never</span>
-                    <label class="chip inline"><input type="checkbox" id="autoSyncToggle"> 🔁 Auto-sync (5 min)</label>
+                    <label class="chip inline"><input type="checkbox" id="autoSyncToggle"> 🔁 Auto-sync (3 h)</label>
                     <button id="syncRepoBtn" class="primary">🔄 Sync Now</button>
                 </div>
 
@@ -303,10 +293,20 @@
                     <div class="setting-row">
                         <label>🌙 Theme</label>
                         <select id="themeSelect"><option value="dark">Dark</option><option value="light">Light</option></select>
-                        <label>🖥 Tray icon</label>
-                        <input type="checkbox" id="trayToggle" checked>
                         <label>☠ Show dead</label>
                         <input type="checkbox" id="showDeadConfigs">
+                    </div>
+                    <div class="setting-row">
+                        <label>🙈 Hidden launch</label>
+                        <label class="chip"><input type="checkbox" id="hiddenLaunchToggle"> Start Vasler.bat in the background (no console window)</label>
+                    </div>
+                    <div class="setting-row">
+                        <span class="hint" id="hiddenLaunchHint">When enabled, the next double-click of <code>Vasler.bat</code> starts the local server in the background with a tray icon and no console window. Right-click the tray icon for <b>Open Vasler</b> / <b>Stop Vasler &amp; Exit</b>. Turn this off to get the normal console window back.</span>
+                    </div>
+                    <div class="setting-row">
+                        <label>⏹ Server</label>
+                        <button id="stopServerBtn" class="danger" title="Stop the local Vasler server and remove the tray icon (works in hidden mode too)">⏹ Stop server</button>
+                        <span class="hint">Shuts the local server down. Use this or the tray icon to close Vasler when hidden.</span>
                     </div>
                 </div>
 
@@ -341,6 +341,17 @@
                 </div>
 
                 <div class="card settings-card">
+                    <h3>🌐 Network, Proxy &amp; Mirrors</h3>
+                    <div class="setting-row">
+                        <label>Proxy URL</label>
+                        <input type="text" id="proxyUrl" class="grow" placeholder="socks5://127.0.0.1:1080 or http://127.0.0.1:8080 — empty = direct">
+                    </div>
+                    <div class="setting-row">
+                        <span class="hint" id="proxyUrlHint">Used for GitHub, Telegram and other filtered sources. Public mirrors (jsDelivr CDN, allorigins, codetabs, r.jina.ai) are tried automatically when direct access fails. Syntax: <code>http://host:port</code>, <code>https://host:port</code>, <code>socks5://host:port</code> (optional user:pass@).</span>
+                    </div>
+                </div>
+
+                <div class="card settings-card">
                     <h3>📌 Updates</h3>
                     <div class="setting-row">
                         <label>Version</label><span id="versionDisplay" class="accent">v2.0.0</span>
@@ -357,17 +368,17 @@
 
         <!-- Log panel (starts expanded; header is clickable) -->
         <div class="log-panel" id="logPanel">
-            <div class="log-header" title="Click to collapse/expand">
-              <span>📋 Log</span>
+            <div class="log-header" title="Click to collapse/expand the log">
+                <span class="log-title">📋 Log</span>
                 <div class="log-controls">
-                    <select id="logFilter">
+                    <select id="logFilter" title="Filter log by level" aria-label="Filter log by level">
                         <option value="all">All</option><option value="info">Info</option>
                         <option value="success">Success</option><option value="warning">Warn</option>
                         <option value="error">Error</option><option value="debug">Debug</option>
                     </select>
-                    <button id="clearLogBtn">🗑</button>
-                    <button id="copyLogBtn">📄</button>
-                    <button id="toggleLogBtn">▲</button>
+                    <button id="clearLogBtn" title="Clear log" aria-label="Clear log">🗑</button>
+                    <button id="copyLogBtn" title="Copy visible log entries" aria-label="Copy visible log entries">📄</button>
+                    <button id="toggleLogBtn" title="Collapse log" aria-label="Collapse log" aria-expanded="true" aria-controls="logContent">▶</button>
                 </div>
             </div>
             <pre id="logContent" role="log" aria-live="polite" aria-relevant="additions text"></pre>

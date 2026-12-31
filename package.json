@@ -1,61 +1,28 @@
 {
   "name": "vasler",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "description": "Professional Proxy & Config Collector",
-  "main": "dist/main/main.js",
+  "main": "dist/server/server.js",
   "scripts": {
-    "build": "tsc && node scripts/copy-renderer.cjs",
-    "start": "npm run build && electron .",
-    "dev": "npm run build && electron . --dev",
-    "pack": "electron-builder --dir",
-    "dist": "electron-builder",
-    "build:win": "electron-builder --win",
-    "build:mac": "electron-builder --mac",
-    "build:linux": "electron-builder --linux"
-  },
-  "build": {
-    "appId": "com.vasler.app",
-    "productName": "Vasler",
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "dist/**/*",
-      "node_modules/**/*",
-      "assets/**/*",
-      "src/renderer/**/*"
-    ],
-    "win": {
-      "target": "nsis",
-      "icon": "assets/icon.png"
-    },
-    "mac": {
-      "target": "dmg",
-      "icon": "assets/icon.png"
-    },
-    "linux": {
-      "target": "AppImage",
-      "icon": "assets/icon.png"
-    }
+    "build": "tsc",
+    "start": "npm run build && node dist/server/server.js",
+    "serve": "node dist/server/server.js",
+    "smoke": "node scripts/smoke-test.js",
+    "dev": "npm run build && node dist/server/server.js --no-open"
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.8",
     "@types/node": "^20.0.0",
-    "@types/node-fetch": "^2.6.13",
-    "electron": "^44.0.0",
-    "electron-builder": "^26.0.12",
     "typescript": "^5.7.3"
   },
   "dependencies": {
-    "adm-zip": "^0.6.0",
-    "axios": "^1.12.2",
-    "node-fetch": "^3.3.2"
+    "adm-zip": "^0.6.0"
   },
   "keywords": [
     "proxy",
     "v2ray",
     "collector",
-    "electron"
+    "node"
   ],
   "author": "",
   "license": "ISC",

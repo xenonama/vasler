@@ -91,9 +91,12 @@ export interface AppSettings {
     timeout: number;
     language: 'en' | 'fa';
     theme: 'dark' | 'light';
-    trayEnabled: boolean;
+    /** Start the portable Vasler.bat in the background without a console window */
+    hiddenLaunch: boolean;
     showDeadConfigs: boolean;
     xrayPath?: string;
+    /** Optional network proxy for source downloads (http://, https://, socks5://) */
+    proxyUrl?: string;
     /** Feature: limit / time range */
     maxTotalConfigs: number;
     maxConfigsPerSource: number;

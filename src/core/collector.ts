@@ -7,8 +7,8 @@ import { Parser } from './parser';
 import { Validator } from './validator';
 import { Exporter } from './exporter';
 import { PathManager } from './path-manager';
+import { fetchTextSmart, smartFetch } from './net';
 
-const USER_AGENT = 'Vasler/2.0.0 (+https://github.com/xenonama/vasler)';
 const FETCH_TIMEOUT_MS = 15000;
 const TELEGRAM_CHANNELS_DEFAULT = ['mtproxy', 'proxy_mtm', 'MTProtoProxies'];
 
@@ -31,6 +31,9 @@ export class Collector extends EventEmitter {
     private reposLoaded = false;
     private isRunning = false;
     private stopFlag = false;
+    private dropCurrentFlag = false;
+    private currentRepoName: string | null = null;
+    private activeAbort: AbortController | null = null;
     private settings: AppSettings | null = null;
     private repoFile: string;
     private deadline: number | null = null;
@@ -182,6 +185,9 @@ export class Collector extends EventEmitter {
         if (this.isRunning) throw new Error('Collection already running');
         this.isRunning = true;
         this.stopFlag = false;
+        this.dropCurrentFlag = false;
+        this.currentRepoName = null;
+        this.activeAbort = null;
         this.settings = settings;
 
         // GUARANTEE state cleanup on ANY exit path — a throw mid-run must never
@@ -191,6 +197,9 @@ export class Collector extends EventEmitter {
         } finally {
             this.isRunning = false;
             this.deadline = null;
+            this.currentRepoName = null;
+            this.dropCurrentFlag = false;
+            this.activeAbort = null;
         }
     }
 
@@ -238,6 +247,9 @@ export class Collector extends EventEmitter {
         for (const [name, repo] of filtered) {
             if (this.stopFlag || this.timedOut()) { stopped = true; break; }
             done++;
+            this.currentRepoName = name;
+            this.dropCurrentFlag = false;
+            let dropped = false;
             this.emitStatus(`📥 ${name}`, 'downloading', { current: done, total: filtered.size, currentRepo: name });
             this.log(`📥 (${done}/${filtered.size}) ${name}`, 'info');
 
@@ -245,11 +257,14 @@ export class Collector extends EventEmitter {
                 let contents: { label: string; text: string }[] = [];
                 if (String(repo.type) === 'telegram') {
                     contents = await this.fetchTelegram(repo as TelegramRepo, name);
+                    if (this.dropCurrentFlag) dropped = true;
                 } else {
                     contents = [];
                     for (const url of repo.files || []) {
                         if (this.stopFlag || this.timedOut()) { stopped = true; break; }
+                        if (this.dropCurrentFlag) { dropped = true; break; }
                         const text = await this.fetchUrl(url);
+                        if (this.dropCurrentFlag) { dropped = true; break; }
                         if (text) contents.push({ label: url.split('/').pop() || url, text });
                         else this.log(`  ❌ Fetch failed: ${url}`, 'error');
                         await this.yield(); // keep UI responsive
@@ -257,17 +272,20 @@ export class Collector extends EventEmitter {
                 }
 
                 let srcProxies = 0, srcConfigs = 0, rejected = 0;
-                for (const { text } of contents) {
+                for (const { text } of dropped ? [] : contents) {
                     if (this.stopFlag || this.timedOut()) { stopped = true; break; }
+                    if (this.dropCurrentFlag) { dropped = true; break; }
                     const result = parser.parse(text, name);
                     rejected += result.rejected;
                     for (const p of result.proxies) { if (this.addProxy(p, settings)) srcProxies++; else this.stats.duplicatesSkipped++; }
                     let hitGlobalLimit = false;
                     for (const c of result.configs) {
+                        if (this.dropCurrentFlag) { dropped = true; break; }
                         if (this.stats.totalConfigs >= (settings.maxTotalConfigs || Infinity)) { hitGlobalLimit = true; break; }
                         if (srcConfigs >= (settings.maxConfigsPerSource || Infinity)) break;
                         if (this.addConfig(c)) srcConfigs++; else this.stats.duplicatesSkipped++;
                     }
+                    if (dropped) break;
                     if (hitGlobalLimit) {
                         this.log(`📦 Global config limit reached (${settings.maxTotalConfigs}) — stopping collection`, 'warning');
                         stopped = true;
@@ -277,16 +295,34 @@ export class Collector extends EventEmitter {
                     await this.yield();
                 }
 
-                if (contents.length) this.stats.successfulSources++;
-                this.stats.rejectedLines += rejected;
-                this.log(`  ✅ ${name}: +${srcProxies} proxies, +${srcConfigs} configs` +
-                    (rejected ? `, ${rejected} invalid lines skipped` : ''), srcProxies + srcConfigs > 0 ? 'success' : 'debug');
-                this.emitStatus(`✅ ${name}`, 'processing', { current: done, total: filtered.size });
+                // No longer cancellable once this repo's download/parse is over.
+                this.currentRepoName = null;
+                if (dropped) {
+                    this.log(`⏭️ ${name}: dropped — moving to the next repository`, 'warning');
+                    this.emitStatus(`⏭️ ${name} dropped`, 'processing', { current: done, total: filtered.size, currentRepo: '' });
+                } else {
+                    if (contents.length) this.stats.successfulSources++;
+                    this.stats.rejectedLines += rejected;
+                    this.log(`  ✅ ${name}: +${srcProxies} proxies, +${srcConfigs} configs` +
+                        (rejected ? `, ${rejected} invalid lines skipped` : ''), srcProxies + srcConfigs > 0 ? 'success' : 'debug');
+                    this.emitStatus(`✅ ${name}`, 'processing', { current: done, total: filtered.size, currentRepo: '' });
+                }
             } catch (err: any) {
-                this.log(`  ❌ ${name}: ${err.message}`, 'error');
+                this.currentRepoName = null;
+                if (this.dropCurrentFlag) {
+                    this.log(`⏭️ ${name}: dropped — moving to the next repository`, 'warning');
+                    this.emitStatus(`⏭️ ${name} dropped`, 'processing', { current: done, total: filtered.size, currentRepo: '' });
+                } else {
+                    this.log(`  ❌ ${name}: ${err.message}`, 'error');
+                }
             }
+            this.currentRepoName = null;
+            this.dropCurrentFlag = false;
             await this.yield();
         }
+
+        this.currentRepoName = null;
+        this.dropCurrentFlag = false;
 
         // Stop / timeout paths still deliver results collected so far
         if (stopped) {
@@ -322,17 +358,31 @@ export class Collector extends EventEmitter {
             stopped ? 'error' : 'done',
             { current: filtered.size, total: filtered.size }
         );
-        // ALWAYS fire complete so renderer/tray reset even after Stop/timeout
+        // ALWAYS fire complete so the UI resets even after Stop/timeout
         this.emit('complete', this.stats);
     }
 
     stop(): void {
         this.stopFlag = true;
+        try { this.activeAbort?.abort(); } catch { /* noop */ }
         this.emitStatus('⏹️ Stopping…', 'error');
         this.log('⏹️ Stop requested…', 'warning');
     }
 
+    /** Skip the repository currently being checked and continue with the next one. */
+    dropCurrentRepo(): string | null {
+        if (!this.isRunning || !this.currentRepoName || this.dropCurrentFlag) return null;
+        const name = this.currentRepoName;
+        this.dropCurrentFlag = true;
+        try { this.activeAbort?.abort(); } catch { /* noop */ }
+        this.log(`⏭️ Drop requested for ${name}…`, 'warning');
+        return name;
+    }
+
     get running(): boolean { return this.isRunning; }
+
+    /** Name of the repository currently being checked, or null when idle/between repos. */
+    get activeRepoName(): string | null { return this.currentRepoName; }
 
     // ================= internals =================
 
@@ -403,7 +453,7 @@ export class Collector extends EventEmitter {
         let preferredLabel: string | null = null; // mirror that worked — try first for the rest of the run
 
         for (let i = 0; i < channels.length; i++) {
-            if (this.stopFlag || this.timedOut()) break;
+            if (this.stopFlag || this.timedOut() || this.dropCurrentFlag) break;
             const ch = sanitizeChannel(channels[i]);
             if (!ch) continue;
 
@@ -411,7 +461,7 @@ export class Collector extends EventEmitter {
 
             const mirrors = [...buildTelegramMirrors(ch)];
             // dynamic Wayback snapshot slot (after live view)
-            const archive = await waybackSnapshotUrl(`https://t.me/s/${ch}`);
+            const archive = await waybackSnapshotUrl(`https://t.me/s/${ch}`, this.settings?.proxyUrl);
             if (archive) mirrors.splice(1, 0, archive);
             // promote previously-successful mirror
             if (preferredLabel) {
@@ -421,7 +471,9 @@ export class Collector extends EventEmitter {
 
             let got = false;
             for (const m of mirrors) {
-                const text = await this.fetchUrl(m.url, true);
+                if (this.stopFlag || this.dropCurrentFlag) break;
+                const text = await this.fetchUrl(m.url, true, false);
+                if (this.stopFlag || this.dropCurrentFlag) break;
                 if (text && text.length > 120) {
                     const extracted = extractLinksFromHtml(text);
                     if (extracted.length) {
@@ -434,8 +486,10 @@ export class Collector extends EventEmitter {
                     }
                 }
             }
-            if (!got) this.log(`  ⚠️ @${ch}: unreachable on every mirror (${mirrors.length} tried, private/blocked?)`, 'warning');
-            this.yield();
+            if (!got && !this.stopFlag && !this.dropCurrentFlag) {
+                this.log(`  ⚠️ @${ch}: unreachable on every mirror (${mirrors.length} tried, private/blocked?)`, 'warning');
+            }
+            await this.yield();
         }
         return out;
     }
@@ -466,23 +520,25 @@ export class Collector extends EventEmitter {
         return results.slice(0, count).map(({ p, ms }) => { p.latency = ms; return p; });
     }
 
-    private async fetchUrl(url: string, html = false): Promise<string | null> {
+    private async fetchUrl(url: string, html = false, allowMirrors = true): Promise<string | null> {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+        this.activeAbort = controller;
         try {
-            const res = await fetch(url, {
-                headers: {
-                    'User-Agent': USER_AGENT,
-                    ...(html ? { Accept: 'text/html,application/xhtml+xml' } : {})
-                },
-                signal: controller.signal
+            const res = await fetchTextSmart(url, {
+                proxy: this.settings?.proxyUrl || '',
+                html,
+                timeoutMs: FETCH_TIMEOUT_MS,
+                signal: controller.signal,
+                mirrors: allowMirrors
             });
-            if (!res.ok) return null;
-            return await res.text();
+            if (res.via !== 'direct' && res.via !== 'proxy') {
+                try { this.log(`  🌐 ${new URL(url).hostname}: fetched via ${res.via}`, 'debug'); } catch { /* noop */ }
+            }
+            return res.text;
         } catch {
             return null;
         } finally {
-            clearTimeout(timer);
+            if (this.activeAbort === controller) this.activeAbort = null;
         }
     }
 
@@ -493,6 +549,8 @@ export class Collector extends EventEmitter {
             phase: status,
             proxiesFound: this.stats.totalProxies,
             configsFound: this.stats.totalConfigs,
+            // Always present (empty when no repo is active) so the UI can clear it.
+            currentRepo: this.currentRepoName || '',
             ...extra
         });
     }
@@ -545,15 +603,12 @@ export function sanitizeChannel(raw: string): string {
 }
 
 /** Latest Wayback Machine snapshot for a target URL, if any */
-async function waybackSnapshotUrl(target: string): Promise<{ url: string; label: string } | null> {
+async function waybackSnapshotUrl(target: string, proxy?: string): Promise<{ url: string; label: string } | null> {
     try {
         const api = `https://archive.org/wayback/available?url=${encodeURIComponent(target)}`;
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 8000);
-        const res = await fetch(api, { signal: ctrl.signal });
-        clearTimeout(timer);
+        const res = await smartFetch(api, { proxy, timeoutMs: 8000 });
         if (!res.ok) return null;
-        const j: any = await res.json();
+        const j: any = JSON.parse(await res.text());
         const snap = j?.archived_snapshots?.closest;
         if (!snap?.url || snap.available === false) return null;
         const url = snap.url.startsWith('http') ? snap.url : `https:${snap.url}`;

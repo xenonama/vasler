@@ -91,9 +91,8 @@ input, select, textarea, button { font-family: inherit; font-size: 13px; color: 
     height: 40px; background: color-mix(in srgb, var(--bg2) 88%, transparent);
     backdrop-filter: blur(8px);
     border-bottom: 1px solid var(--border);
-    -webkit-app-region: drag; padding-left: 12px; position: relative; z-index: 60;
+    padding-left: 12px; position: relative; z-index: 60;
 }
-#titleBar button { -webkit-app-region: no-drag; }
 .tb-left { display: flex; align-items: center; gap: 9px; }
 .app-icon { font-size: 16px; filter: drop-shadow(0 0 6px rgba(76,194,255,.5)); }
 .app-title { font-weight: 700; letter-spacing: .3px; }
@@ -103,17 +102,6 @@ input, select, textarea, button { font-family: inherit; font-size: 13px; color: 
     border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
     padding: 1px 8px; border-radius: 20px;
 }
-.tb-right { display: flex; height: 100%; }
-.title-btn {
-    width: 46px; height: 100%; background: transparent; border: none;
-    color: var(--fg); cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center;
-    transition: background var(--speed) var(--ease);
-}
-.title-btn svg { display: block; opacity: .8; }
-.title-btn:hover { background: var(--bg3); }
-.title-btn:hover svg { opacity: 1; }
-.title-btn.close:hover { background: var(--bad); color: #fff; }
 
 /* ---------- 4. Layout ---------- */
 .main-layout { display: flex; height: calc(100% - 40px); }
@@ -384,7 +372,7 @@ body[data-running="1"] .progress-fill::after { animation: sheen 1.4s var(--ease)
     transition: width .18s var(--ease);
 }
 .log-panel.collapsed { width: 52px; }
-.log-panel.collapsed .log-header span:first-child,
+.log-panel.collapsed .log-title,
 .log-panel.collapsed #logContent,
 .log-panel.collapsed .log-controls select,
 .log-panel.collapsed .log-controls button:not(#toggleLogBtn) { display: none; }
@@ -397,19 +385,26 @@ body[data-running="1"] .progress-fill::after { animation: sheen 1.4s var(--ease)
 }
 .log-header:hover { background: var(--bg3); }
 .log-header button, .log-header select { cursor: pointer; }
-.log-controls { display: flex; gap: 4px; }
+.log-title { white-space: nowrap; }
+.log-controls { display: flex; align-items: center; gap: 4px; }
 .log-controls button, .log-controls select { padding: 3px 8px; font-size: 11.5px; }
+#toggleLogBtn { min-width: 28px; text-align: center; }
 #logContent {
     flex: 1; overflow-y: auto; overflow-x: hidden; padding: 9px;
     font-family: var(--mono); font-size: 11.5px; line-height: 1.55;
     user-select: text; white-space: pre-wrap; word-break: break-word;
 }
-.log-entry { margin-bottom: 2px; padding: 1px 0; border-left: 2px solid transparent; padding-left: 7px; }
-.log-time { color: var(--muted); margin-right: 6px; opacity: .7; }
+.log-entry { margin-bottom: 3px; padding: 1px 0; border-left: 2px solid transparent; padding-left: 7px; }
+.log-time { color: var(--muted); opacity: .75; font-variant-numeric: tabular-nums; }
+.log-level {
+    display: inline-block; font-size: 10px; font-weight: 700; line-height: 1.5;
+    letter-spacing: .3px; text-transform: uppercase; border-radius: 4px;
+    padding: 0 4px; margin: 0 5px 0 3px; background: color-mix(in srgb, currentColor 16%, transparent);
+}
 .level-error { color: var(--bad); border-left-color: var(--bad); }
 .level-success { color: var(--ok); border-left-color: var(--ok); }
 .level-warning { color: var(--warn); border-left-color: var(--warn); }
-.level-debug { color: var(--muted); opacity: .75; }
+.level-debug { color: var(--muted); }
 .level-info { color: var(--accent); border-left-color: color-mix(in srgb, var(--accent) 55%, transparent); }
 
 /* ---------- 11. Toasts ---------- */
@@ -469,7 +464,17 @@ body[data-running="1"] .progress-fill::after { animation: sheen 1.4s var(--ease)
         position: fixed; left: 0; right: 0; bottom: 0; width: 100%; height: 34vh;
         border-left: none; border-top: 1px solid var(--border); z-index: 90;
         box-shadow: 0 -8px 26px var(--shadow-md);
+        transition: width .18s var(--ease), height .18s var(--ease);
     }
+    /* Collapsed on narrow screens: a small strip in the corner instead of an empty box. */
+    .log-panel.collapsed {
+        left: 0; right: auto; width: 52px; height: auto;
+        border-top-right-radius: var(--radius); overflow: hidden;
+        box-shadow: var(--shadow-md);
+    }
+    .log-panel.collapsed .log-header { border-bottom: none; }
+    body.log-collapsed .content-area { padding-bottom: 58px; }
+    body.log-collapsed #toasts { bottom: 12px; }
     .stat-grid { gap: 6px; }
     .stat-value { font-size: 19px; }
     .config-name { max-width: 46vw; }

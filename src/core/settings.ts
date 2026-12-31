@@ -16,13 +16,14 @@ export const DEFAULT_SETTINGS: Omit<AppSettings, 'outputDir'> & { outputDir?: st
     speedTest: true,
     language: 'en',
     theme: 'dark',
-    trayEnabled: true,
+    hiddenLaunch: false,
     showDeadConfigs: false,
     maxTotalConfigs: 100000,
     maxConfigsPerSource: 20000,
     maxRunMinutes: 30,
     autoSyncEnabled: false,
-    xrayDeepPing: true
+    xrayDeepPing: true,
+    proxyUrl: ''
 };
 
 /** Typed settings store backed by PathManager.settingsFile. Merges over defaults. */
@@ -56,6 +57,8 @@ export class SettingsStore {
         for (const k of Object.keys(loaded) as (keyof AppSettings)[]) {
             if ((loaded as any)[k] === undefined || (loaded as any)[k] === null) delete (loaded as any)[k];
         }
+        // Legacy: the system-tray option was removed — migrate old settings files silently.
+        delete (loaded as any).trayEnabled;
         // Heal stale relative outputDir (e.g. "proxy_output" or "./proxy_output" saved
         // in dev, or an app.asar-tainted path from a previous packaged build).
         if (typeof (loaded as any).outputDir === 'string') {
@@ -96,6 +99,16 @@ export class SettingsStore {
         merged.maxConfigsPerSource = clampInt(merged.maxConfigsPerSource, 500, 500_000, 20000);
         merged.maxRunMinutes = clampInt(merged.maxRunMinutes, 1, 1440, 30);
         if (merged.theme !== 'light' && merged.theme !== 'dark') merged.theme = 'dark';
+        merged.hiddenLaunch = !!merged.hiddenLaunch;
+        delete (merged as any).trayEnabled;   // removed option — never persist it again
+        // remember a trimmed xray path; drop it only when explicitly emptied/null
+        const rawXray = (merged as any).xrayPath;
+        if (rawXray !== undefined) {
+            const clean = rawXray == null ? '' : String(rawXray).trim();
+            if (clean) merged.xrayPath = clean;
+            else delete (merged as any).xrayPath;
+        }
+        merged.proxyUrl = typeof merged.proxyUrl === 'string' ? merged.proxyUrl.trim() : '';
         this.cache = merged;
         try {
             fs.mkdirSync(this.paths.userDataDir, { recursive: true });

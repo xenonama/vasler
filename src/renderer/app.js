@@ -1,10 +1,42 @@
 /* ============================================================
-   Vasler v2.0 renderer — sandboxed, no node integration.
-   All IPC through window.vasler (preload bridge).
+   Vasler v2.0 renderer — runs in the browser.
+   Talks to the local Node server via /api + /events (SSE).
    ============================================================ */
 'use strict';
 
-const api = window.vasler;
+const api = (() => {
+    const listeners = new Map();
+    let source = null;
+    function connect() {
+        if (source) return;
+        source = new EventSource('/events');
+        source.onmessage = (ev) => {
+            let msg;
+            try { msg = JSON.parse(ev.data); } catch { return; }
+            const set = listeners.get(msg.channel);
+            if (set) set.forEach(cb => { try { cb(msg.payload); } catch (e) { console.error(e); } });
+        };
+    }
+    return {
+        async invoke(channel, ...args) {
+            const res = await fetch('/api/' + encodeURIComponent(channel), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ args: args.map(a => a === undefined ? null : a) })
+            });
+            let data = null;
+            try { data = await res.json(); } catch { /* noop */ }
+            if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+            return data;
+        },
+        on(channel, callback) {
+            connect();
+            if (!listeners.has(channel)) listeners.set(channel, new Set());
+            listeners.get(channel).add(callback);
+            return () => listeners.get(channel)?.delete(callback);
+        }
+    };
+})();
 const $ = (id) => document.getElementById(id);
 
 // ============================================================
@@ -23,12 +55,17 @@ const state = {
     tagFilter: '',
     loadCounts: {},
     startedAt: 0,
-    logExpanded: false,
-    autoSyncTimer: null
+    logExpanded: true,
+    autoSyncTimer: null,
+    xraySavedPath: '',
+    currentRepo: '',
+    pinging: false
 };
 
-const CURRENT_VERSION = '2.1.1';
+const CURRENT_VERSION = '2.2.0';
 const ROW_HEIGHT = 54;
+const AUTO_SYNC_INTERVAL_MS = 3 * 60 * 60 * 1000;   // 3 hours
+const LOG_MAX_ENTRIES = 1500;
 
 // ============================================================
 //  Utils
@@ -71,47 +108,98 @@ async function copyText(text) {
 // ============================================================
 //  Log
 // ============================================================
-const LOG_ICONS = { info: '📌', success: '✅', error: '❌', warning: '⚠️', debug: '🔍' };
+const LOG_LEVELS = ['info', 'success', 'warning', 'error', 'debug'];
+
+/** Accept common level aliases ("warn", "err", "ok"…) and fall back to info. */
+function normalizeLogLevel(level) {
+    const raw = String(level == null ? '' : level).trim().toLowerCase();
+    if (raw === 'warn' || raw === 'warning') return 'warning';
+    if (raw === 'err' || raw === 'error') return 'error';
+    if (raw === 'ok' || raw === 'success') return 'success';
+    if (raw === 'debug' || raw === 'trace') return 'debug';
+    return LOG_LEVELS.includes(raw) ? raw : 'info';
+}
 
 function log(message, level = 'info') {
     const box = $('logContent');
     if (!box) return;
-    // smart autoscroll: follow only when user is already near the bottom
-    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+    const lvl = normalizeLogLevel(level);
+    const text = message == null ? '' : String(message);
+    // Follow new lines only while the user is at the bottom (or while the panel is
+    // collapsed/hidden, so reopening always lands on the newest entry).
+    const follow = !state.logExpanded || (box.scrollHeight - box.scrollTop - box.clientHeight < 48);
+
     const entry = document.createElement('div');
-    entry.className = `log-entry level-${escapeHtml(level)}`;
-    entry.textContent = `${new Date().toLocaleTimeString()} ${LOG_ICONS[level] || ''} [${level}] ${message}`;
-    entry.dataset.level = level;
+    entry.className = `log-entry level-${lvl}`;
+    entry.dataset.level = lvl;
+
+    const time = document.createElement('span');
+    time.className = 'log-time';
+    time.textContent = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+    const tag = document.createElement('span');
+    tag.className = 'log-level';
+    tag.textContent = lvl;
+
+    // Build with text nodes — messages are never interpreted as HTML.
+    entry.append(time, ' ', tag, ' ', document.createTextNode(text));
+
     const filter = $('logFilter')?.value || 'all';
-    if (filter !== 'all' && filter !== level) entry.style.display = 'none';
+    if (filter !== 'all' && filter !== lvl) entry.style.display = 'none';
+
     box.appendChild(entry);
-    while (box.childElementCount > 1500) box.removeChild(box.firstChild); // cap DOM growth
-    if (nearBottom) box.scrollTop = box.scrollHeight;
+    while (box.childElementCount > LOG_MAX_ENTRIES) box.removeChild(box.firstChild); // cap DOM growth
+    if (follow) box.scrollTop = box.scrollHeight;
 }
 
-$('clearLogBtn').addEventListener('click', () => { $('logContent').textContent = ''; });
-$('copyLogBtn').addEventListener('click', () =>
-    copyText(Array.from($('logContent').children).map(e => e.textContent).join('\n')));
-$('logFilter').addEventListener('change', function () {
-    document.querySelectorAll('.log-entry').forEach(e => {
-        e.style.display = (this.value === 'all' || e.dataset.level === this.value) ? '' : 'none';
-    });
+function visibleLogEntries() {
+    const box = $('logContent');
+    if (!box) return [];
+    return Array.from(box.children).filter(e => e.style.display !== 'none');
+}
+
+$('clearLogBtn').addEventListener('click', () => {
+    $('logContent').textContent = '';
+    $('logContent').scrollTop = 0;
 });
-$('toggleLogBtn').addEventListener('click', () => setLogExpanded(!state.logExpanded));
+$('copyLogBtn').addEventListener('click', () => {
+    const text = visibleLogEntries().map(e => e.textContent).join('\n');
+    if (!text) { toast('Log is empty', 'info', 1600); return; }
+    copyText(text);
+});
+$('logFilter').addEventListener('change', function () {
+    const level = this.value;
+    Array.from($('logContent').children).forEach(e => {
+        e.style.display = (level === 'all' || e.dataset.level === level) ? '' : 'none';
+    });
+    // After filtering, show the newest matching entries.
+    $('logContent').scrollTop = $('logContent').scrollHeight;
+});
+$('toggleLogBtn').addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    setLogExpanded(!state.logExpanded);
+});
 // whole header toggles too — bigger hit target
 document.querySelector('.log-header').addEventListener('click', (ev) => {
     if (ev.target.closest('button, select')) return;   // don't double-toggle controls
     setLogExpanded(!state.logExpanded);
 });
-$('logPanel').addEventListener('dblclick', () => setLogExpanded(true));
 
 function setLogExpanded(expand) {
+    const panel = $('logPanel'), btn = $('toggleLogBtn'), box = $('logContent');
+    if (!panel || !btn) return;
     state.logExpanded = !!expand;
-    $('logPanel').classList.toggle('collapsed', !state.logExpanded);
-    const btn = $('toggleLogBtn');
-    btn.textContent = state.logExpanded ? '▼' : '▲';
+    panel.classList.toggle('collapsed', !state.logExpanded);
+    document.body.classList.toggle('log-collapsed', !state.logExpanded);
+    // Right-side panel: expanded points toward the edge (collapse), collapsed points inward (expand).
+    btn.textContent = state.logExpanded ? '▶' : '◀';
     btn.title = state.logExpanded ? 'Collapse log' : 'Expand log';
+    btn.setAttribute('aria-label', btn.title);
     btn.setAttribute('aria-expanded', String(state.logExpanded));
+    if (state.logExpanded && box) {
+        // Jump to the newest entry when the panel is opened again.
+        requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+    }
 }
 setLogExpanded(true);   // logs visible on launch — no hidden-panel confusion
 
@@ -126,6 +214,8 @@ async function saveSettings(partial) {
 }
 
 function readSettingsFromDom() {
+    const proxyRaw = $('proxyUrl') ? $('proxyUrl').value.trim() : '';
+    const proxySafe = isValidProxyInput(proxyRaw) ? proxyRaw : (state.settings?.proxyUrl || '');
     return {
         outputDir: $('outputDir').value.trim() || undefined,
         ports: $('ports').value.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n)),
@@ -141,8 +231,9 @@ function readSettingsFromDom() {
         csvOutput: $('csv').checked,
         fullJson: $('fullJson').checked,
         theme: $('themeSelect').value,
-        trayEnabled: $('trayToggle').checked,
+        hiddenLaunch: $('hiddenLaunchToggle').checked,
         showDeadConfigs: $('showDeadConfigs').checked,
+        proxyUrl: proxySafe,
         protocols: Array.from(document.querySelectorAll('#protocolsContainer input')).filter(c => c.checked).map(c => c.value)
     };
 }
@@ -163,8 +254,10 @@ function applySettingsToDom(s) {
     $('txtOutput').checked = s.txtOutput !== false;
     $('csv').checked = !!s.csvOutput;
     $('fullJson').checked = !!s.fullJson;
-    $('trayToggle').checked = s.trayEnabled !== false;
+    $('hiddenLaunchToggle').checked = !!s.hiddenLaunch;
     $('showDeadConfigs').checked = !!s.showDeadConfigs;
+    if ($('proxyUrl')) $('proxyUrl').value = s.proxyUrl || '';
+    updateProxyHint();
     setTheme(s.theme === 'light' ? 'light' : 'dark');
     document.querySelectorAll('#protocolsContainer input').forEach(cb => {
         cb.checked = !s.protocols?.length ? ['http', 'socks5'].includes(cb.value) : s.protocols.includes(cb.value);
@@ -175,9 +268,80 @@ function setTheme(theme) {
     document.body.dataset.theme = theme;
     $('themeSelect').value = theme;
 }
+
+// ---- Network proxy input (used for filtered sources + mirrors) ----
+function isValidProxyInput(raw) {
+    const v = String(raw || '').trim();
+    if (!v) return true;
+    let s = v;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'http://' + s;
+    try {
+        const u = new URL(s);
+        if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol)) return false;
+        if (!u.hostname) return false;
+        if (u.port && !(Number(u.port) > 0 && Number(u.port) <= 65535)) return false;
+        return true;
+    } catch { return false; }
+}
+
+const PROXY_HINT_HTML = 'Used for GitHub, Telegram and other filtered sources. Public mirrors (jsDelivr CDN, allorigins, codetabs, r.jina.ai) are tried automatically when direct access fails. Syntax: <code>http://host:port</code>, <code>https://host:port</code>, <code>socks5://host:port</code> (optional user:pass@).';
+function updateProxyHint() {
+    const el = $('proxyUrlHint');
+    const input = $('proxyUrl');
+    if (!el || !input) return;
+    const v = input.value.trim();
+    if (v && !isValidProxyInput(v)) {
+        el.style.color = 'var(--bad)';
+        el.textContent = '⚠️ Invalid proxy URL — use http://host:port or socks5://host:port (optional user:pass@).';
+    } else {
+        el.style.color = '';
+        el.innerHTML = PROXY_HINT_HTML;
+    }
+}
+if ($('proxyUrl')) {
+    $('proxyUrl').addEventListener('input', updateProxyHint);
+    $('proxyUrl').addEventListener('change', function () {
+        const v = this.value.trim();
+        if (v && !isValidProxyInput(v)) {
+            toast('Invalid proxy URL — expected http://host:port or socks5://host:port', 'error', 6000);
+            log('⚠️ Invalid proxy URL ignored: ' + v, 'warning');
+        } else if (v) {
+            log('🌐 Source proxy set: ' + v.replace(/\/\/[^@/]*@/, '//***@'), 'info');
+        }
+        updateProxyHint();
+    });
+}
 $('themeSelect').addEventListener('change', () => {
     setTheme($('themeSelect').value);
     saveSettings({ theme: $('themeSelect').value });
+});
+
+// On/off option for the portable launcher: hidden start (no console window).
+$('hiddenLaunchToggle').addEventListener('change', function () {
+    const on = this.checked;
+    saveSettings({ hiddenLaunch: on });
+    toast(on ? 'Hidden launch on — Vasler.bat will start in the background' : 'Hidden launch off — Vasler.bat will show its console window', 'info', 4000);
+    log(on ? '🙈 Hidden launch enabled for Vasler.bat' : '🪟 Hidden launch disabled for Vasler.bat', 'info');
+});
+
+// Stop the local server (fallback when running hidden: the tray icon does the same).
+$('stopServerBtn').addEventListener('click', async function () {
+    if (!confirm('Stop the Vasler server?\n\nThe UI will stop working until you start Vasler again.')) return;
+    const btn = this;
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '⏳ Stopping…';
+    try {
+        await api.invoke('shutdown-server');
+        toast('Vasler server stopped — you can close this tab', 'info', 8000);
+        log('⏹ Vasler server stopped from Settings', 'info');
+        btn.textContent = '⏹ Server stopped';
+    } catch (e) {
+        toast('Stop server failed: ' + e.message, 'error', 5000);
+        log('❌ Stop server failed: ' + e.message, 'error');
+        btn.disabled = false;
+        btn.textContent = old;
+    }
 });
 
 $('resetBtn').addEventListener('click', async () => {
@@ -198,8 +362,9 @@ function queueSettingsSave() {
 }
 document.querySelectorAll('input:not(.repo-select), select, textarea').forEach(el => {
     el.addEventListener('change', () => {
-        if (el.id === 'themeSelect') return;      // handled above
-        if (el.id === 'autoSyncToggle') return;   // handled separately
+        if (el.id === 'themeSelect') return;          // handled above
+        if (el.id === 'autoSyncToggle') return;       // handled separately
+        if (el.id === 'hiddenLaunchToggle') return;   // handled separately
         queueSettingsSave();
     });
 });
@@ -240,17 +405,25 @@ $('sidebar').addEventListener('keydown', (ev) => {
 
 api.on('switch-tab', (tab) => switchTab(tab));
 
-$('minimizeBtn').addEventListener('click', () => api.invoke('minimize-window'));
-$('maximizeBtn').addEventListener('click', () => api.invoke('maximize-window'));
-$('closeBtn').addEventListener('click', () => api.invoke('close-window'));
 
 // ============================================================
 //  Collector tab
 // ============================================================
+function updateDropRepoButton() {
+    const btn = $('dropRepoBtn');
+    if (!btn) return;
+    const active = !!state.running && !!state.currentRepo;
+    btn.disabled = !active;
+    btn.title = active
+        ? `Cancel "${state.currentRepo}" and continue with the next repository`
+        : 'Cancel the repository currently being checked and continue with the next one';
+}
+
 function setRunning(run) {
     state.running = run;
     $('startBtn').disabled = run;
     $('stopBtn').disabled = !run;
+    updateDropRepoButton();
     // drives CSS: pulsing status dot + progress sheen
     document.body.toggleAttribute('data-running', !!run);
 }
@@ -262,7 +435,11 @@ function updateStatus(d) {
     $('statusMessage').textContent = d.message || '';
     $('statusProxies').textContent = `🌐 ${fmt(d.proxiesFound ?? lastStatus.proxiesFound)}`;
     $('statusConfigs').textContent = `📋 ${fmt(d.configsFound ?? lastStatus.configsFound)}`;
-    if (d.currentRepo) $('statusRepo').textContent = `📁 ${d.currentRepo}`;
+    if ('currentRepo' in d) {
+        state.currentRepo = d.currentRepo || '';
+        $('statusRepo').textContent = state.currentRepo ? `📁 ${state.currentRepo}` : '📁 –';
+        updateDropRepoButton();
+    }
 
     if (d.total > 0) {
         const pct = Math.min(100, Math.round((d.current / d.total) * 100));
@@ -295,6 +472,8 @@ $('startBtn').addEventListener('click', async () => {
     try {
         await saveSettings();                               // persist BEFORE starting
         state.startedAt = Date.now();
+        state.currentRepo = '';
+        $('statusRepo').textContent = '📁 –';
         $('progressFill').style.width = '0%'; $('progressText').textContent = '0%'; $('etaText').textContent = '';
         setRunning(true);
         await api.invoke('start-collection', state.settings);
@@ -307,24 +486,57 @@ $('startBtn').addEventListener('click', async () => {
 });
 
 $('stopBtn').addEventListener('click', () => api.invoke('stop-collection').catch(() => {}));
+
+// Drop (cancel) the repository currently being checked; collection continues with the next one.
+$('dropRepoBtn').addEventListener('click', async () => {
+    const btn = $('dropRepoBtn');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+        const res = await api.invoke('drop-current-repo');
+        if (res && res.dropped) {
+            // The server aborts the active fetch and logs the skip; clear the
+            // current-repo label until the next repo starts.
+            state.currentRepo = '';
+            $('statusRepo').textContent = '📁 –';
+            toast(`Dropped "${res.dropped}" — moving to the next repository`, 'info', 4000);
+        } else {
+            toast((res && res.error) || 'No repository is currently being checked', 'warning', 3500);
+        }
+    } catch (e) {
+        toast('Drop failed: ' + e.message, 'error', 5000);
+        log('❌ Drop repo failed: ' + e.message, 'error');
+    } finally {
+        updateDropRepoButton();
+    }
+});
+
 $('refreshBtn').addEventListener('click', () => refreshResults());
-api.on('collector-log', (d) => log(d.message, d.level));
+api.on('collector-log', (d) => {
+    if (!d) return;
+    if (typeof d === 'string') { log(d, 'info'); return; }
+    log(d.message, d.level);
+});
 api.on('collector-status', updateStatus);
 api.on('collector-complete', () => {
     setRunning(false);
-    updateTraylessState();
+    state.currentRepo = '';
+    $('statusRepo').textContent = '📁 –';
+    updateDropRepoButton();
     refreshResults();
+    // Keep the Pinger in sync with the configs received by this scan.
+    if (!state.pinging) loadConfigsForPinger().catch(() => {});
 });
 // main failed mid-run (export error, repo load crash…) — resync buttons immediately
 api.on('collector-error', (payload) => {
     setRunning(false);
+    state.currentRepo = '';
+    $('statusRepo').textContent = '📁 –';
+    updateDropRepoButton();
     const msg = typeof payload === 'string' ? payload : (payload?.message || 'unknown error');
     log('❌ Collector error: ' + msg, 'error');
     toast('Collection error: ' + msg, 'error', 6000);
 });
-api.on('tray-start', () => switchTab('collector'));
-
-function updateTraylessState() { /* hook for tray sync via main; kept for clarity */ }
 
 // ============================================================
 //  Results tab (+ single config test)
@@ -535,21 +747,34 @@ function moveConfigBetweenLists(raw, aliveNow, latency) {
     if (aliveNow) state.aliveConfigs.sort((a, b) => a.latency - b.latency);
 }
 
+/**
+ * Load the configs kept by the collector after the last scan into the Pinger.
+ * Returns the number loaded, or -1 when the server could not be reached.
+ */
 async function loadConfigsForPinger() {
     const protocols = ['vless', 'vmess', 'trojan', 'shadowsocks'];
     const all = [];
+    let failed = 0;
     for (const proto of protocols) {
-        const rows = await api.invoke('get-configs-by-type', proto, 20000);
-        for (const row of rows) {
+        let rows = [];
+        try {
+            rows = await api.invoke('get-configs-by-type', proto, 20000);
+        } catch (e) {
+            failed++;
+            log(`⚠️ Could not load ${proto} configs for Pinger: ${e.message}`, 'warning');
+        }
+        for (const row of Array.isArray(rows) ? rows : []) {
             const raw = typeof row === 'string' ? row : row.raw;
             const tags = typeof row === 'string' ? [] : (row.tags || []);
-            all.push({ raw, protocol: proto, tags, latency: -1, name: makeName(raw, proto) });
+            if (raw) all.push({ raw, protocol: proto, tags, latency: -1, name: makeName(raw, proto) });
         }
     }
+    if (failed === protocols.length) return -1;   // keep whatever is already shown
     state.allConfigs = all;
     state.aliveConfigs = []; state.deadConfigs = [];
     buildTagFilter();
     renderPinger();
+    return all.length;
 }
 
 function makeName(raw, proto) {
@@ -566,11 +791,14 @@ function makeName(raw, proto) {
 function buildTagFilter() {
     const tags = new Set();
     for (const c of state.allConfigs) (c.tags || []).forEach(t => tags.add(t));
+    const tagList = Array.from(tags).sort();
     const sel = $('tagFilter');
-    const current = sel.value;
+    const current = state.tagFilter || sel.value;
     sel.innerHTML = `<option value="">🏷 All tags</option>` +
-        Array.from(tags).sort().map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
-    sel.value = current;
+        tagList.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+    // Keep the current tag only if the new scan still contains it.
+    sel.value = tagList.includes(current) ? current : '';
+    state.tagFilter = sel.value || '';
 }
 
 function filtered(list) {
@@ -597,9 +825,64 @@ function renderPinger() {
 
 $('tagFilter').addEventListener('change', function () { state.tagFilter = this.value; renderPinger(); });
 
+// ---- "Open Scanned Data": load the configs received by the scan for pinging ----
+let scannedDataBusy = false;
+async function openScannedData(switchToPinger, clickedBtn) {
+    if (scannedDataBusy) return -1;
+    if (state.pinging) {
+        toast('A ping is running — wait for it to finish first', 'info', 3000);
+        return -1;
+    }
+    scannedDataBusy = true;
+    const btns = [$('openScannedDataBtn'), $('pingScannedDataBtn')].filter(Boolean);
+    const pingBtns = [$('pingAllBtn'), $('deepScanBtn')].filter(Boolean);
+    const labels = btns.map(b => b.textContent);
+    btns.forEach(b => { b.disabled = true; });
+    pingBtns.forEach(b => { b.disabled = true; });
+    if (clickedBtn) clickedBtn.textContent = '⏳ Loading scanned data…';
+    try {
+        const count = await loadConfigsForPinger();
+        if (count < 0) {
+            toast('Could not read scanned data from the server', 'error', 5000);
+            return count;
+        }
+        if (switchToPinger) switchTab('pinger');
+        if (count > 0) {
+            toast(`📂 Loaded ${count} scanned config${count === 1 ? '' : 's'} into the Pinger`, 'success', 3500);
+            log(`📂 Opened scanned data: ${count} config${count === 1 ? '' : 's'} ready to ping`, 'info');
+        } else {
+            toast('No scanned configs yet — run a collection first', 'info', 4000);
+            log('📂 Scanned data is empty — run a collection first', 'info');
+        }
+        return count;
+    } catch (e) {
+        toast('Open scanned data failed: ' + e.message, 'error', 5000);
+        log('❌ Open scanned data failed: ' + e.message, 'error');
+        return -1;
+    } finally {
+        btns.forEach((b, i) => { b.disabled = false; b.textContent = labels[i]; });
+        pingBtns.forEach(b => { b.disabled = false; });
+        scannedDataBusy = false;
+    }
+}
+$('openScannedDataBtn').addEventListener('click', function () { openScannedData(false, this); });
+$('pingScannedDataBtn').addEventListener('click', function () { openScannedData(true, this); });
+
 async function runPing(handler, label) {
+    if (state.pinging) return;
+    if (scannedDataBusy) {
+        toast('Loading scanned data — try again in a moment', 'info', 2500);
+        return;
+    }
     if (!state.allConfigs.length) await loadConfigsForPinger();
+    if (!state.allConfigs.length) {
+        $('pingerStatus').textContent = 'No scanned configs to ping';
+        toast('No scanned configs yet — run a collection first', 'info', 4000);
+        return;
+    }
+    state.pinging = true;
     $('pingAllBtn').disabled = true; $('deepScanBtn').disabled = true;
+    $('openScannedDataBtn').disabled = true; $('pingScannedDataBtn').disabled = true;
     $('pingerStatus').textContent = label;
     log(label, 'info');
     // main truncates to 200 anyway — snapshot AND cap here so we never ship
@@ -627,7 +910,9 @@ async function runPing(handler, label) {
         $('pingerStatus').textContent = '❌ Error';
         log('❌ Ping error: ' + e.message, 'error');
     } finally {
+        state.pinging = false;
         $('pingAllBtn').disabled = false; $('deepScanBtn').disabled = false;
+        $('openScannedDataBtn').disabled = false; $('pingScannedDataBtn').disabled = false;
     }
 }
 $('pingAllBtn').addEventListener('click', () => runPing('ping-all-configs', '📡 Pinging all…'));
@@ -936,12 +1221,21 @@ async function syncRepositories() {
     } finally { btn.disabled = false; btn.textContent = '🔄 Sync Now'; }
 }
 
+function startAutoSync() {
+    if (state.autoSyncTimer) clearInterval(state.autoSyncTimer);
+    state.autoSyncTimer = setInterval(syncRepositories, AUTO_SYNC_INTERVAL_MS);
+}
+function stopAutoSync() {
+    if (state.autoSyncTimer) clearInterval(state.autoSyncTimer);
+    state.autoSyncTimer = null;
+}
+
 $('autoSyncToggle').addEventListener('change', function () {
     if (this.checked) {
-        state.autoSyncTimer = setInterval(syncRepositories, 300000);
-        toast('Auto-sync on (5 min)', 'info');
+        startAutoSync();
+        toast('Auto-sync on (every 3 hours)', 'info');
     } else {
-        clearInterval(state.autoSyncTimer); state.autoSyncTimer = null;
+        stopAutoSync();
         toast('Auto-sync off', 'info');
     }
     saveSettings({ autoSyncEnabled: this.checked });
@@ -963,7 +1257,8 @@ api.on('repositories-loaded', async (repos) => {
 });
 
 $('browseBtn').addEventListener('click', async () => {
-    const dir = await api.invoke('select-directory');
+    let dir = await api.invoke('select-directory');
+    if (!dir) dir = window.prompt('Output directory path (leave empty for default):', $('outputDir').value.trim());
     if (dir) { $('outputDir').value = dir; saveSettings(); }
 });
 
@@ -984,6 +1279,7 @@ mirrorLimit('maxRunMinutesOut', 'maxRunMinutes');
 // ============================================================
 function applyXrayInfo(info) {
     if (!info) return;
+    state.xraySavedPath = info.savedPath || '';
     const srcLabel = info.source === 'auto' ? 'bundled' : info.source === 'settings' ? 'custom path' : '—';
     const st = $('xrayStatus'), ver = $('xrayVersionInfo'), pd = $('xrayPathDisplay');
     if (info.valid) { st.textContent = `✅ Ready (${srcLabel})`; st.style.color = 'var(--ok)'; }
@@ -991,8 +1287,13 @@ function applyXrayInfo(info) {
     else if (info.reason) { st.textContent = `❌ ${String(info.reason).replace(/_/g, ' ')}`; st.style.color = 'var(--bad)'; }
     else { st.textContent = '❌ Not installed'; st.style.color = 'var(--bad)'; }
     ver.textContent = info.valid ? info.version : '–';
-    pd.textContent = info.activePath || info.savedPath || '–';
-    pd.title = info.detail || info.activePath || '';
+    // Prefer showing the remembered custom path, even when bundled auto-failover is active
+    pd.textContent = info.savedPath || info.activePath || '–';
+    const titleParts = [];
+    if (info.savedPath) titleParts.push(`Saved: ${info.savedPath}`);
+    if (info.activePath && info.activePath !== info.savedPath) titleParts.push(`Active: ${info.activePath}`);
+    if (info.detail) titleParts.push(info.detail);
+    pd.title = titleParts.join('\n');
 }
 
 async function loadXrayInfo(force = true) {
@@ -1022,10 +1323,14 @@ api.on('xray-download-progress', (d) => {
 });
 
 $('selectXrayBtn').addEventListener('click', async () => {
-    const file = await api.invoke('select-xray-file');
+    let file = await api.invoke('select-xray-file');
+    if (!file) {
+        const current = state.xraySavedPath || ($('xrayPathDisplay').textContent !== '–' ? $('xrayPathDisplay').textContent : '');
+        file = window.prompt('Full path to the Xray executable (remembered across restarts):', current);
+    }
     if (!file) return;
     const res = await api.invoke('set-xray-path', file);
-    if (res.success) { toast(`Xray v${res.version} saved ✓`, 'success'); log(`📂 Xray path saved: ${file}`, 'success'); }
+    if (res.success) { toast(`Xray v${res.version} saved ✓`, 'success'); log(`📂 Xray path saved: ${res.path || file}`, 'success'); }
     else { toast('Rejected: ' + res.error, 'error', 7000); log('❌ Xray rejected: ' + res.error, 'error'); }
     loadXrayInfo(true);
 });
@@ -1072,26 +1377,16 @@ api.on('menu-export', () => toast('Use Results ▸ Copy buttons to export config
     } catch { setTheme('dark'); }
 
     $('versionDisplay').textContent = 'v' + CURRENT_VERSION;
-    trayStateInit();
     loadXrayInfo(false);
     await loadRepositories();
     await loadConfigsForPinger();
 
     log(`🚀 Vasler v${CURRENT_VERSION} ready`, 'success');
-    log('💡 Pick protocols ▸ Start Collection. Use 🧪 Test buttons to check single configs.', 'info');
+    log('💡 Pick protocols ▸ Start Collection. Use 🧪 Test buttons or 📂 Open Scanned Data in the Pinger to test configs.', 'info');
 
     if (state.settings?.autoSyncEnabled) {
         $('autoSyncToggle').checked = true;
-        state.autoSyncTimer = setInterval(syncRepositories, 300000);
+        startAutoSync();
     }
+    updateDropRepoButton();
 })();
-
-async function trayStateInit() {
-    try { $('trayToggle').checked = await api.invoke('get-tray-status'); } catch {}
-}
-
-$('trayToggle').addEventListener('change', async function () {
-    await api.invoke('toggle-tray', this.checked);
-    log('🖥 Tray ' + (this.checked ? 'on' : 'off'), 'info');
-    saveSettings({ trayEnabled: this.checked });
-});

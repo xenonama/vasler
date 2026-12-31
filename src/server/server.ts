@@ -1,37 +1,53 @@
-import { app, BrowserWindow, Menu, ipcMain, dialog, shell, Tray, nativeImage, NativeImage } from 'electron';
+import * as http from 'http';
 import * as path from 'path';
 import * as fs from 'fs';
-import axios from 'axios';
+import * as os from 'os';
 import { spawn } from 'child_process';
+import AdmZip from 'adm-zip';
 import { Collector } from '../core/collector';
 import { PathManager } from '../core/path-manager';
 import { SettingsStore } from '../core/settings';
 import { XrayManager, MIN_XRAY_VERSION, XrayResolution } from '../core/xray-manager';
+import { fetchJsonSmart, smartFetch, isValidProxyUrl } from '../core/net';
 import { AppSettings, SingleTestResult } from '../types';
 
 // ============================================================
-//  Core singletons
+//  Core singletons (no Electron — plain Node + browser UI)
 // ============================================================
-const paths = new PathManager(app.getPath('userData'), app.getAppPath().includes('app.asar') ? app.getPath('userData') : app.getAppPath());
+const rootDir = path.join(__dirname, '..', '..');
+const paths = new PathManager(undefined, rootDir);
 const settingsStore = new SettingsStore(paths);
 const xrayManager = new XrayManager(paths);
 
-let mainWindow: BrowserWindow | null = null;
-let tray: Tray | null = null;
 let collector: Collector | null = null;
-let trayEnabled = true;
-let isQuitting = false;
 
-// temp config files registry — cleaned on quit (bugfix: leaked ping_N.json)
+// temp config files registry — cleaned on quit
 const tempFiles = new Set<string>();
 function registerTemp(file: string): void { tempFiles.add(file); }
 function cleanupTemp(file: string): void {
-    try { fs.rmSync(file, { force: true }); } catch {}
+    try { fs.rmSync(file, { force: true }); } catch { /* noop */ }
     tempFiles.delete(file);
 }
 function cleanupAllTemp(): void {
     for (const f of Array.from(tempFiles)) cleanupTemp(f);
-    try { fs.rmSync(paths.tempDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(paths.tempDir, { recursive: true, force: true }); } catch { /* noop */ }
+}
+
+// ============================================================
+//  Browser event bridge (Server-Sent Events)
+// ============================================================
+const sseClients = new Set<http.ServerResponse>();
+
+function emit(channel: string, payload?: unknown): void {
+    if (!sseClients.size) return;
+    const frame = `data: ${JSON.stringify({ channel, payload })}\n\n`;
+    for (const res of sseClients) {
+        try { res.write(frame); } catch { sseClients.delete(res); }
+    }
+}
+
+function sendLog(message: string, level: 'info' | 'success' | 'error' | 'warning' | 'debug'): void {
+    emit('collector-log', { message, level, timestamp: new Date() });
 }
 
 // ============================================================
@@ -85,13 +101,70 @@ function xrayInfoPayload(res: XrayResolution) {
 // ============================================================
 //  Helpers
 // ============================================================
-function sendLog(message: string, level: 'info' | 'success' | 'error' | 'warning' | 'debug'): void {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.webContents.send('collector-log', { message, level, timestamp: new Date() });
+function openWithSystem(target: string): void {
+    try {
+        if (process.platform === 'win32') {
+            spawn('explorer', [target], { detached: true, stdio: 'ignore' }).unref();
+        } else if (process.platform === 'darwin') {
+            spawn('open', [target], { detached: true, stdio: 'ignore' }).unref();
+        } else {
+            spawn('xdg-open', [target], { detached: true, stdio: 'ignore' }).unref();
+        }
+    } catch { /* noop */ }
 }
 
 function safeExternal(url: string): boolean {
-    try { return /^https?:\/\//i.test(new URL(url).protocol); } catch { return false; }
+    try { return /^https?:$/.test(new URL(url).protocol); } catch { return false; }
+}
+
+// ============================================================
+//  Hidden-mode tray helper (Windows only, no Electron)
+//  When Vasler.bat starts the server hidden (--hidden), a tiny PowerShell
+//  WinForms helper adds a notification-area icon so the user can open the UI
+//  or stop the server without Task Manager. If it cannot start, the Settings
+//  "Stop server" button and Task Manager still work.
+// ============================================================
+const HIDDEN_MODE = process.argv.includes('--hidden');
+let trayProc: ReturnType<typeof spawn> | null = null;
+
+function startTrayHelper(port: number): void {
+    if (!HIDDEN_MODE || process.platform !== 'win32' || trayProc) return;
+    const script = path.join(rootDir, 'scripts', 'windows', 'Vasler-tray.ps1');
+    if (!fs.existsSync(script)) {
+        console.error(`Tray helper not found: ${script}`);
+        return;
+    }
+    try {
+        const child = spawn('powershell.exe', [
+            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+            '-File', script, '-ServerPid', String(process.pid), '-Port', String(port)
+        ], { cwd: rootDir, stdio: 'ignore', windowsHide: true });
+        // Note: not detached — detached PowerShell exits before running the script.
+        // The helper watches our PID and closes itself if the server goes away.
+        child.on('error', (err) => { console.error('Tray helper failed to start:', err.message); });
+        child.unref();
+        trayProc = child;
+        // No kill on shutdown: the helper notices our PID is gone and removes
+        // its icon cleanly (a killed PowerShell can leave a ghost tray icon).
+    } catch (err: any) {
+        console.error('Tray helper failed to start:', err?.message || err);
+    }
+}
+
+/**
+ * Mirror the "Hidden launch" setting into a tiny marker file that the portable
+ * Vasler.bat checks on startup. The .bat cannot parse settings.json, so this
+ * on/off flag is what makes double-clicking it start the server without a
+ * console window.
+ */
+function syncHiddenLaunchFlag(hidden: boolean): void {
+    try {
+        paths.ensureDirSync(paths.userDataDir);
+        if (hidden) fs.writeFileSync(paths.hiddenLaunchFlag, 'on\r\n', 'utf-8');
+        else fs.rmSync(paths.hiddenLaunchFlag, { force: true });
+    } catch (err) {
+        console.error('Failed to update hidden-launch flag:', err);
+    }
 }
 
 // ============================================================
@@ -129,7 +202,7 @@ async function pingWithXray(rawConfig: string, xrayPath: string, timeoutMs = 300
                 let output = '';
                 let timer: NodeJS.Timeout | null = setTimeout(() => {
                     timer = null;
-                    try { proc.kill(); } catch {}
+                    try { proc.kill(); } catch { /* noop */ }
                     cleanupTemp(configFile);
                     done(-1);
                 }, timeoutMs + 1500);
@@ -192,7 +265,7 @@ async function testSingleConfig(raw: string, deep = false): Promise<SingleTestRe
         registerTemp(file);
         try { fs.writeFileSync(file, JSON.stringify(cfg)); } catch { resolve(false); return; }
         const proc = spawn(xrayPath, ['test', '-c', file]);
-        const killTimer = setTimeout(() => { try { proc.kill(); } catch {} resolve(false); }, 6000);
+        const killTimer = setTimeout(() => { try { proc.kill(); } catch { /* noop */ } resolve(false); }, 6000);
         proc.on('error', () => { clearTimeout(killTimer); resolve(false); });
         proc.on('close', (code) => { clearTimeout(killTimer); cleanupTemp(file); resolve(code === 0); });
     });
@@ -206,103 +279,21 @@ async function testSingleConfig(raw: string, deep = false): Promise<SingleTestRe
 }
 
 // ============================================================
-//  Window / tray
-// ============================================================
-function createTray(): Tray {
-    let icon: NativeImage;
-    try {
-        const iconPath = path.join(app.getAppPath(), 'assets/icon.png');
-        icon = fs.existsSync(iconPath)
-            ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
-            : nativeImage.createEmpty();
-    } catch { icon = nativeImage.createEmpty(); }
-    tray = new Tray(icon);
-    tray.setToolTip('🚀 Vasler — Proxy Collector');
-    updateTrayMenu();
-    tray.on('click', toggleMainWindow);
-    tray.on('double-click', showMainWindow);
-    return tray;
-}
-
-function showMainWindow(): void {
-    if (!mainWindow) return;
-    mainWindow.show(); mainWindow.focus(); updateTrayMenu();
-}
-function hideMainWindow(): void { mainWindow?.hide(); updateTrayMenu(); }
-function toggleMainWindow(): void {
-    if (!mainWindow) return;
-    mainWindow.isVisible() ? hideMainWindow() : showMainWindow();
-}
-
-function updateTrayMenu(): void {
-    if (!tray) return;
-    const visible = mainWindow?.isVisible() ?? false;
-    tray.setContextMenu(Menu.buildFromTemplate([
-        { label: '🚀 Vasler v2.1.1', enabled: false },
-        { type: 'separator' },
-        { label: visible ? '🔽 Hide' : '🔼 Show', click: toggleMainWindow },
-        { label: '⏹️ Stop Collection', enabled: collector?.running ?? false, click: () => collector?.stop() },
-        { type: 'separator' },
-        { label: `📊 Proxies: ${collector?.stats.totalProxies ?? 0}`, enabled: false },
-        { label: `📋 Configs: ${collector?.stats.totalConfigs ?? 0}`, enabled: false },
-        { type: 'separator' },
-        { label: '⚙️ Settings', click: () => { showMainWindow(); mainWindow?.webContents.send('switch-tab', 'settings'); } },
-        { label: '❌ Quit', click: () => { isQuitting = true; app.quit(); } }
-    ]));
-}
-
-function createMenu(): void {
-    Menu.setApplicationMenu(Menu.buildFromTemplate([
-        { label: 'File', submenu: [
-            { label: 'Import Profile', click: () => mainWindow?.webContents.send('menu-import') },
-            { label: 'Export Profile', click: () => mainWindow?.webContents.send('menu-export') },
-            { type: 'separator' },
-            { label: 'Toggle Tray', click: () => { trayEnabled = !trayEnabled; applyTrayState(); settingsStore.patch('trayEnabled', trayEnabled); } },
-            { type: 'separator' }, { role: 'quit' }
-        ]},
-        { label: 'View', submenu: [
-            { role: 'reload' }, { role: 'toggleDevTools' },
-            { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
-            { type: 'separator' }, { role: 'togglefullscreen' }
-        ]},
-        { label: 'Help', submenu: [{ label: 'About Vasler', click: showAbout }] }
-    ]));
-}
-
-function applyTrayState(): void {
-    if (trayEnabled) { if (!tray) createTray(); }
-    else if (tray) { tray.destroy(); tray = null; }
-}
-
-function showAbout(): void {
-    dialog.showMessageBox(mainWindow!, {
-        type: 'info', title: 'About Vasler',
-        message: 'Vasler v2.1.1\nProfessional Proxy & Config Collector',
-        detail: 'Electron • TypeScript • contextIsolation'
-    });
-}
-
-// ============================================================
 //  Collector wiring
 // ============================================================
 function ensureCollector(outputDir?: string): Collector {
     if (!collector) {
         collector = new Collector(paths, paths.repositoriesFile);
-        collector.on('log', d => { if (!mainWindow || mainWindow.isDestroyed()) return; mainWindow.webContents.send('collector-log', d); });
-        collector.on('status', s => { if (!mainWindow || mainWindow.isDestroyed()) return; mainWindow.webContents.send('collector-status', s); });
-        collector.on('complete', stats => {
-            if (!mainWindow || mainWindow.isDestroyed()) return;
-            mainWindow.webContents.send('collector-complete', stats);
-            if (tray) { tray.setToolTip(`🚀 Vasler — ${stats.totalProxies} proxies`); updateTrayMenu(); }
-        });
-        collector.on('error', e => { if (!mainWindow || mainWindow.isDestroyed()) return; mainWindow.webContents.send('collector-error', e); });
+        collector.on('log', d => emit('collector-log', d));
+        collector.on('status', s => emit('collector-status', s));
+        collector.on('complete', stats => emit('collector-complete', stats));
+        collector.on('error', e => emit('collector-error', e));
     }
     // keep output dir in sync with Settings, but never yank it mid-run
     if (outputDir && !collector.running) {
         let resolved = paths.resolveOutput(outputDir);
-        // Final guard: if somehow still inside app.asar, force default
         if (resolved.includes('app.asar')) resolved = paths.defaultOutputDir();
-        try { paths.ensureDirSync(resolved); } catch { resolved = paths.defaultOutputDir(); try { paths.ensureDirSync(resolved); } catch {} }
+        try { paths.ensureDirSync(resolved); } catch { resolved = paths.defaultOutputDir(); try { paths.ensureDirSync(resolved); } catch { /* noop */ } }
         collector.outputDir = resolved;
     }
     return collector;
@@ -314,25 +305,28 @@ async function initializeRepositories(): Promise<void> {
         await c.loadRepositories();
         c.outputDir = paths.defaultOutputDir();
         pushRepositories();
-        checkForNewRepositories().catch(() => {});
+        checkForNewRepositories().catch(() => { /* noop */ });
     } catch (err) {
         console.error('init repos failed:', err);
     }
 }
 
 function pushRepositories(): void {
-    if (!collector || !mainWindow || mainWindow.isDestroyed()) return;
+    if (!collector) return;
     const obj: Record<string, unknown> = {};
     for (const [name, repo] of collector.getRepositories()) obj[name] = repo;
-    mainWindow.webContents.send('repositories-loaded', obj);
+    emit('repositories-loaded', obj);
 }
 
 const MASTER_REPO_URL = 'https://raw.githubusercontent.com/xenonama/vasler-repo-list/refs/heads/main/repositories.json';
 async function fetchMasterRepos(): Promise<Record<string, any> | null> {
     try {
-        const res = await fetch(MASTER_REPO_URL);
-        if (!res.ok) return null;
-        const data: any = await res.json();
+        const { data, via } = await fetchJsonSmart(MASTER_REPO_URL, {
+            proxy: settingsStore.load().proxyUrl,
+            timeoutMs: 15000
+        });
+        if (via !== 'direct' && via !== 'proxy') sendLog(`🌐 Master repo list fetched via ${via}`, 'debug');
+        if (!data || typeof data !== 'object') return null;
         const repos = data.repositories && typeof data.repositories === 'object' ? data.repositories : data;
         const out: Record<string, any> = {};
         for (const [name, repo] of Object.entries(repos)) {
@@ -352,65 +346,58 @@ async function checkForNewRepositories(): Promise<void> {
     for (const [name, repo] of Object.entries(master)) {
         if (!collector.getRepositories().has(name)) fresh[name] = repo;
     }
-    if (Object.keys(fresh).length && mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('new-repositories-available', { count: Object.keys(fresh).length, repositories: fresh });
+    if (Object.keys(fresh).length) {
+        emit('new-repositories-available', { count: Object.keys(fresh).length, repositories: fresh });
     }
 }
 
 // ============================================================
-//  IPC surface
+//  API surface (HTTP POST /api/<channel>)
 // ============================================================
-function setupIpcHandlers(): void {
-
-    // ---- window ----
-    ipcMain.handle('minimize-window', () => { trayEnabled && tray ? hideMainWindow() : mainWindow?.minimize(); });
-    ipcMain.handle('maximize-window', () => { if (mainWindow?.isMaximized()) mainWindow.unmaximize(); else mainWindow?.maximize(); });
-    ipcMain.handle('close-window', () => { trayEnabled && tray ? hideMainWindow() : (isQuitting = true, mainWindow?.close()); });
-
-    // ---- tray ----
-    ipcMain.handle('toggle-tray', (_e, enabled: boolean) => {
-        trayEnabled = !!enabled; applyTrayState(); settingsStore.patch('trayEnabled', trayEnabled);
-        return trayEnabled;
-    });
-    ipcMain.handle('get-tray-status', () => trayEnabled);
+type Handler = (...args: any[]) => unknown | Promise<unknown>;
+const handlers: Record<string, Handler> = {
 
     // ---- settings ----
-    ipcMain.handle('get-settings', () => settingsStore.load());
-    ipcMain.handle('save-settings', (_e, partial: Partial<AppSettings>) => {
+    'get-settings': () => settingsStore.load(),
+    'save-settings': (partial: Partial<AppSettings>) => {
         if (!partial || typeof partial !== 'object') return false;
-        const saved = settingsStore.save(partial);
-        if (typeof saved.trayEnabled === 'boolean' && saved.trayEnabled !== trayEnabled) {
-            trayEnabled = saved.trayEnabled; applyTrayState();
+        if (partial.proxyUrl !== undefined && partial.proxyUrl !== null && !isValidProxyUrl(String(partial.proxyUrl))) {
+            throw new Error('Invalid proxy URL — use http://host:port or socks5://host:port');
         }
+        const saved = settingsStore.save(partial);
+        if (partial.hiddenLaunch !== undefined) syncHiddenLaunchFlag(saved.hiddenLaunch);
         return true;
-    });
-    ipcMain.handle('reset-settings', () => { settingsStore.reset(); return settingsStore.load(); });
+    },
+    'reset-settings': () => {
+        const fresh = settingsStore.reset();
+        syncHiddenLaunchFlag(fresh.hiddenLaunch);
+        return fresh;
+    },
 
     // ---- repositories ----
-    ipcMain.handle('load-repositories', async () => { await ensureCollector().loadRepositories(); pushRepositories(); return true; });
-    ipcMain.handle('add-repository', async (_e, name: string, repo: any) => {
+    'load-repositories': async () => { await ensureCollector().loadRepositories(); pushRepositories(); return true; },
+    'add-repository': async (name: string, repo: any) => {
         if (typeof name !== 'string' || !name.trim()) return { success: false, error: 'Name is empty' };
         if (name.length > 120) return { success: false, error: 'Name too long (max 120)' };
         if (!repo || !Array.isArray(repo.files) || !repo.files.length) return { success: false, error: 'No URLs/channels provided' };
         const files = repo.files.map(String).map((s: string) => s.trim()).filter(Boolean);
         if (!files.length) return { success: false, error: 'All links were blank' };
         const c = ensureCollector();
-        // a fresh collector that was never loaded must not overwrite the file with an empty map
         if (c.getRepositories().size === 0) await c.loadRepositories();
         const replaced = c.getRepositories().has(name.trim());
         await c.addRepository(name.trim(), { type: String(repo.type || 'proxy_list'), files });
         pushRepositories();
         return { success: true, replaced };
-    });
-    ipcMain.handle('remove-repository', async (_e, name: string) => {
+    },
+    'remove-repository': async (name: string) => {
         await ensureCollector().removeRepository(String(name)); pushRepositories(); return true;
-    });
-    ipcMain.handle('get-repositories', () => {
+    },
+    'get-repositories': () => {
         const obj: Record<string, unknown> = {};
         for (const [n, r] of ensureCollector().getRepositories()) obj[n] = r;
         return obj;
-    });
-    ipcMain.handle('save-repositories-status', async (_e, status: Record<string, boolean>) => {
+    },
+    'save-repositories-status': (status: Record<string, boolean>) => {
         try {
             if (!status || typeof status !== 'object') return false;
             const file = paths.repositoriesFile;
@@ -419,28 +406,27 @@ function setupIpcHandlers(): void {
                 const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
                 repos = data.repositories || data; // wrapper or legacy flat
                 if (repos === data) {
-                    // flat: strip meta keys
                     for (const k of Object.keys(repos)) {
                         if (['version', 'lastUpdated', '_comment', 'meta', 'status', 'repositories'].includes(k)) delete (repos as any)[k];
                     }
                 }
             }
+            fs.mkdirSync(paths.userDataDir, { recursive: true });
             fs.writeFileSync(file, JSON.stringify({ repositories: repos, status }, null, 2));
-            // live-sync so an immediate Start Collection honours the toggles
             if (collector && collector.getRepositories().size > 0) {
                 collector.applyStatusMap(status);
             }
             return true;
         } catch { return false; }
-    });
-    ipcMain.handle('get-repositories-status', async () => {
+    },
+    'get-repositories-status': () => {
         try {
             const file = paths.repositoriesFile;
             if (!fs.existsSync(file)) return {};
             return JSON.parse(fs.readFileSync(file, 'utf-8')).status || {};
         } catch { return {}; }
-    });
-    ipcMain.handle('sync-repositories', async () => {
+    },
+    'sync-repositories': async () => {
         try {
             const master = await fetchMasterRepos();
             if (!master) return { success: false, count: 0, error: 'Fetch failed' };
@@ -452,10 +438,10 @@ function setupIpcHandlers(): void {
             pushRepositories();
             return { success: true, count };
         } catch (err: any) { return { success: false, count: 0, error: err.message }; }
-    });
+    },
 
     // ---- collection ----
-    ipcMain.handle('start-collection', async (_e, userSettings: Partial<AppSettings>) => {
+    'start-collection': async (userSettings: Partial<AppSettings>) => {
         const merged = settingsStore.save(userSettings || {});
         const c = ensureCollector(merged.outputDir);
         try {
@@ -463,23 +449,23 @@ function setupIpcHandlers(): void {
             sendLog('🚀 Starting collection…', 'info');
             await c.start(merged);
         } catch (err: any) {
-            // surface the failure to the renderer so Start/Stop buttons resync
             sendLog(`❌ Collection failed: ${err.message}`, 'error');
-            if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('collector-error', { message: err.message });
-            }
-            throw err; // invoke() rejection lets renderer catch{} reset its own state
-        } finally {
-            updateTrayMenu();
+            emit('collector-error', { message: err.message });
+            throw err;
         }
-    });
-    ipcMain.handle('stop-collection', async () => {
-        collector?.stop();
-        updateTrayMenu();
-        return true;
-    });
+    },
+    'stop-collection': () => { collector?.stop(); return true; },
+    // Drop (cancel) the repository currently being checked; collection moves on to the next one.
+    'drop-current-repo': () => {
+        if (!collector || !collector.running) return { dropped: null, error: 'No collection is running' };
+        const active = collector.activeRepoName;
+        if (!active) return { dropped: null, error: 'No repository is currently being checked' };
+        const dropped = collector.dropCurrentRepo();
+        if (!dropped) return { dropped: null, error: `"${active}" is already being dropped` };
+        return { dropped };
+    },
 
-    ipcMain.handle('get-results', () => {
+    'get-results': () => {
         if (!collector) return { totalProxies: 0, totalConfigs: 0, sources: '0/0', duration: '0', duplicates: 0, rejected: 0 };
         const s = collector.stats;
         return {
@@ -490,9 +476,9 @@ function setupIpcHandlers(): void {
             duplicates: s.duplicatesSkipped,
             rejected: s.rejectedLines
         };
-    });
+    },
 
-    ipcMain.handle('get-proxies', (_e, type: string, limit: number) => {
+    'get-proxies': (type: string, limit: number) => {
         if (!collector) return [];
         const cap = Math.max(1, Math.min(Number(limit) || 20000, 200000));
         if (String(type) === 'configs') return collector.configs.slice(0, cap).map(c => c.raw);
@@ -504,18 +490,18 @@ function setupIpcHandlers(): void {
             out.push(p.rawLink || `${p.ip}:${p.port}`);
         }
         return out;
-    });
+    },
 
-    ipcMain.handle('get-configs-by-type', (_e, protocol: string, limit: number) => {
+    'get-configs-by-type': (protocol: string, limit: number) => {
         if (!collector) return [];
         const cap = Math.max(1, Math.min(Number(limit) || 20000, 200000));
         let configs = collector.configs;
         if (protocol !== 'all') configs = configs.filter(c => c.protocol === protocol);
         return configs.slice(0, cap).map(c => ({ raw: c.raw, tags: c.tags || [] }));
-    });
+    },
 
     // ---- pinger / testing ----
-    ipcMain.handle('ping-all-configs', async (_e, configs: string[]) => {
+    'ping-all-configs': async (configs: string[]) => {
         const latencies: Record<string, number> = {};
         const failover = { fails: 0 };
         const list = (Array.isArray(configs) ? configs : []).map(String).slice(0, 200);
@@ -534,15 +520,15 @@ function setupIpcHandlers(): void {
         }
         sendLog(`✅ Ping complete: ${list.length} tested`, 'success');
         return { latencies };
-    });
+    },
 
-    ipcMain.handle('ping-single-config', async (_e, raw: string) => {
+    'ping-single-config': async (raw: string) => {
         const xrayPath = await requireXray();
         if (!xrayPath) return { latency: -1 };
         return { latency: await pingWithXray(String(raw), xrayPath, 3000) };
-    });
+    },
 
-    ipcMain.handle('deep-scan-configs', async (_e, configs: string[]) => {
+    'deep-scan-configs': async (configs: string[]) => {
         const latencies: Record<string, number> = {};
         const failover = { fails: 0 };
         const list = (Array.isArray(configs) ? configs : []).map(String).slice(0, 200);
@@ -565,9 +551,9 @@ function setupIpcHandlers(): void {
         }
         sendLog(`🔥 Deep scan complete: ${list.length} tested`, 'success');
         return { latencies };
-    });
+    },
 
-    ipcMain.handle('ping-single-config-deep', async (_e, raw: string) => {
+    'ping-single-config-deep': async (raw: string) => {
         const xrayPath = await requireXray();
         if (!xrayPath) return { latency: -1 };
         let best = -1;
@@ -577,104 +563,100 @@ function setupIpcHandlers(): void {
             if (best > 0 && best < 100) break;
         }
         return { latency: best };
-    });
+    },
 
     /** Feature: single config test */
-    ipcMain.handle('test-single-config', async (_e, payload: { raw: string; deep?: boolean }) => {
+    'test-single-config': async (payload: { raw: string; deep?: boolean } | string) => {
         const raw = typeof payload === 'string' ? payload : String(payload?.raw || '');
         const deep = typeof payload === 'object' && !!payload?.deep;
         if (!raw) return { raw: '', valid: false, tcpMs: -1, xrayOk: false, detail: 'empty input' };
         return testSingleConfig(raw.slice(0, 4096), deep);
-    });
+    },
 
     // ---- xray management ----
-    ipcMain.handle('get-xray-path', () => settingsStore.load().xrayPath || null);
-    ipcMain.handle('set-xray-path', async (_e, candidate: string) => {
-        const p = String(candidate || '');
+    'get-xray-path': () => settingsStore.load().xrayPath || null,
+    'set-xray-path': async (candidate: string) => {
+        let p = String(candidate ?? '').trim();
+        if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) p = p.slice(1, -1).trim();
         if (!p) return { success: false, error: 'Empty path' };
+        if (p === '~' || p.startsWith('~/') || p.startsWith('~\\')) p = path.join(os.homedir(), p.slice(1));
+        p = path.resolve(p);
         const fc = xrayManager.validateFile(p);
         if (!fc.ok) return { success: false, error: `${fc.reason}: ${fc.detail}` };
         const full = await xrayManager.validateFull(p);
         if (!full.ok) return { success: false, error: `${full.reason}: ${full.detail}` };
         settingsStore.patch('xrayPath', p);
         invalidateXrayCache();
-        return { success: true, version: full.version };
-    });
-    ipcMain.handle('xray-get-info', async (_e, force?: boolean) =>
-        xrayInfoPayload(await resolveActiveXray(!!force)));
-    ipcMain.handle('xray-validate', async () =>
-        xrayInfoPayload(await resolveActiveXray(true)));
-    ipcMain.handle('xray-reset', async () => {
+        return { success: true, path: p, version: full.version };
+    },
+    'xray-get-info': async (force?: boolean) => xrayInfoPayload(await resolveActiveXray(!!force)),
+    'xray-validate': async () => xrayInfoPayload(await resolveActiveXray(true)),
+    'xray-reset': async () => {
         settingsStore.remove('xrayPath');
         invalidateXrayCache();
         return xrayInfoPayload(await resolveActiveXray(true));
-    });
-    ipcMain.handle('select-xray-file', async () => {
-        const res = await dialog.showOpenDialog(mainWindow!, {
-            title: 'Select Xray executable',
-            properties: ['openFile'],
-            filters: process.platform === 'win32'
-                ? [{ name: 'Executable', extensions: ['exe'] }, { name: 'All Files', extensions: ['*'] }]
-                : [{ name: 'All Files', extensions: ['*'] }]
-        });
-        return (!res.canceled && res.filePaths.length) ? res.filePaths[0] : null;
-    });
+    },
+    // Browser cannot hand out local paths; the UI asks the user to type the path.
+    'select-xray-file': () => null,
+    'select-directory': () => '',
 
-    ipcMain.handle('download-xray', async () => {
-        const win = mainWindow; if (!win) return { success: false, error: 'No window' };
+    'download-xray': async () => {
         try {
             const info = xrayManager.getDownloadInfo(process.platform);
             if (!info) return { success: false, error: `Unsupported platform ${process.platform}/${process.arch}` };
             const dir = xrayManager.ensureDefaultDir();
             const zipPath = path.join(dir, 'xray.zip');
-            win.webContents.send('xray-download-progress', { progress: 0, status: 'start' });
+            emit('xray-download-progress', { progress: 0, status: 'start' });
 
-            const res = await axios({ method: 'get', url: info.url, responseType: 'stream', timeout: 120000 });
-            const total = parseInt((res.headers['content-length'] as string) || '0', 10);
-            let loaded = 0;
-            res.data.on('data', (chunk: Buffer) => {
-                loaded += chunk.length;
-                win.webContents.send('xray-download-progress', {
-                    progress: total ? Math.round(loaded * 100 / total) : 0, status: 'downloading'
-                });
+            // Proxy-aware download (falls back to direct automatically)
+            const res = await smartFetch(info.url, {
+                proxy: settingsStore.load().proxyUrl,
+                timeoutMs: 120000
             });
-            const writer = fs.createWriteStream(zipPath);
-            res.data.pipe(writer);
-            await new Promise<void>((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
+            if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
+            emit('xray-download-progress', { progress: 10, status: 'downloading' });
+            const buf = await res.buffer();
+            if (!buf.length) throw new Error('Download failed: empty file');
+            fs.writeFileSync(zipPath, buf);
+            emit('xray-download-progress', { progress: 70, status: 'downloading' });
+            if (res.via !== 'direct') sendLog(`⬇ Xray archive downloaded via ${res.via}`, 'debug');
 
-            const AdmZip = require('adm-zip');
             new AdmZip(zipPath).extractAllTo(dir, true);
             fs.rmSync(zipPath, { force: true });
-            if (process.platform !== 'win32') { try { fs.chmodSync(path.join(dir, info.fileName), '755'); } catch {} }
+            if (process.platform !== 'win32') { try { fs.chmodSync(path.join(dir, info.fileName), '755'); } catch { /* noop */ } }
 
             invalidateXrayCache();
             const validation = await xrayManager.validateFull(path.join(dir, info.fileName));
-            win.webContents.send('xray-download-progress', { progress: 100, status: 'done' });
+            emit('xray-download-progress', { progress: 100, status: 'done' });
             if (!validation.ok) return { success: false, error: `Post-download validation failed (${validation.reason})` };
             return { success: true, path: path.join(dir, info.fileName), version: validation.version };
         } catch (err: any) {
-            win.webContents.send('xray-download-progress', { progress: 0, status: 'error', error: err.message });
+            emit('xray-download-progress', { progress: 0, status: 'error', error: err.message });
             return { success: false, error: err.message };
         }
-    });
+    },
 
     // ---- misc ----
-    ipcMain.handle('select-directory', async () => {
-        const res = await dialog.showOpenDialog(mainWindow!, { properties: ['openDirectory'] });
-        return res.filePaths[0] || '';
-    });
-    ipcMain.handle('open-output', (_e, dir: string) => {
+    // Shut the whole local server down (tray menu / Settings "Stop server").
+    // Respond first, then exit shortly after so the caller gets a clean reply.
+    'shutdown-server': () => {
+        setTimeout(() => shutdown(), 200);
+        return { ok: true };
+    },
+    'open-output': (dir: string) => {
         const p = paths.resolveOutput(String(dir || ''));
-        if (fs.existsSync(p)) shell.openPath(p);
-    });
-    ipcMain.handle('open-external', (_e, url: string) => {
-        if (safeExternal(String(url))) return shell.openExternal(String(url));
-    });
-    ipcMain.handle('check-update', async (_e, currentVersion: string) => {
+        if (fs.existsSync(p)) openWithSystem(p);
+    },
+    'open-external': (url: string) => {
+        if (safeExternal(String(url))) openWithSystem(String(url));
+    },
+    'check-update': async (currentVersion: string) => {
         try {
-            const res = await fetch('https://raw.githubusercontent.com/xenonama/vasler/main/version.json');
-            if (!res.ok) return { hasUpdate: false, error: `HTTP ${res.status}` };
-            const data: any = await res.json();
+            const { data } = await fetchJsonSmart('https://raw.githubusercontent.com/xenonama/vasler/main/version.json', {
+                proxy: settingsStore.load().proxyUrl,
+                timeoutMs: 15000
+            });
+            if (!data || typeof data !== 'object') return { hasUpdate: false, error: 'Invalid response' };
             const latest = String(data.version || '0.0.0');
             return {
                 hasUpdate: latest !== String(currentVersion),
@@ -683,87 +665,181 @@ function setupIpcHandlers(): void {
                 downloadUrl: data.downloadUrl || 'https://github.com/xenonama/vasler/releases/latest'
             };
         } catch (err: any) { return { hasUpdate: false, error: err.message }; }
+    }
+};
+
+// ============================================================
+//  HTTP server: static renderer + /api + /events (SSE)
+// ============================================================
+const MIME: Record<string, string> = {
+    '.html': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.ico': 'image/x-icon'
+};
+
+const rendererDir = path.join(rootDir, 'src', 'renderer');
+const assetsDir = path.join(rootDir, 'assets');
+
+function serveFile(res: http.ServerResponse, filePath: string): void {
+    fs.stat(filePath, (err, stat) => {
+        if (err || !stat.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Not found'); return; }
+        res.writeHead(200, {
+            'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
+            'Content-Length': stat.size,
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff'
+        });
+        fs.createReadStream(filePath).pipe(res);
     });
 }
 
-// ============================================================
-//  Window bootstrap
-// ============================================================
-function createWindow(): void {
-    trayEnabled = settingsStore.load().trayEnabled !== false;
-
-    mainWindow = new BrowserWindow({
-        width: 1180, height: 820, minWidth: 720, minHeight: 560,
-        webPreferences: {
-            preload: path.join(__dirname, 'preload.js'),
-            contextIsolation: true,
-            nodeIntegration: false,
-            sandbox: true,
-            spellcheck: false
-        },
-        backgroundColor: '#0d1117',
-        frame: false, show: false,
-        icon: path.join(app.getAppPath(), 'assets/icon.png')
+function readJsonBody(req: http.IncomingMessage, limit = 20 * 1024 * 1024): Promise<any> {
+    return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        req.on('data', (c: Buffer) => {
+            size += c.length;
+            if (size > limit) { reject(new Error('Body too large')); req.destroy(); return; }
+            chunks.push(c);
+        });
+        req.on('end', () => {
+            if (!chunks.length) { resolve({}); return; }
+            try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf-8'))); }
+            catch { reject(new Error('Invalid JSON')); }
+        });
+        req.on('error', reject);
     });
+}
 
-    // dist/renderer (copied by build) first, src/renderer fallback for dev without copy
-    const rendererCandidates = [
-        path.join(__dirname, '../renderer/index.html'),
-        path.join(app.getAppPath(), 'src/renderer/index.html')
-    ];
-    const indexHtml = rendererCandidates.find(p => fs.existsSync(p)) || rendererCandidates[0];
-    mainWindow.loadFile(indexHtml);
+const server = http.createServer(async (req, res) => {
+    try {
+        const url = new URL(req.url || '/', 'http://127.0.0.1');
 
-    mainWindow.once('ready-to-show', () => {
-        mainWindow?.show();
-        if (trayEnabled) createTray();
-        initializeRepositories();
-        setTimeout(async () => {
-            const res = await resolveActiveXray(true);
-            if (res.activePath) {
-                sendLog(`✅ Xray ready: v${res.validation?.version} (${res.source === 'auto' ? 'bundled' : 'custom'} @ ${res.activePath})`, 'success');
-            } else {
-                sendLog(`⚠️ No Xray binary (${res.validation?.detail || 'not found'}). Use ⬇ Download or 📂 Change Path in Settings.`, 'warning');
-            }
-        }, 1500);
-    });
-
-    if (process.argv.includes('--dev')) mainWindow.webContents.openDevTools();
-
-    mainWindow.on('closed', () => { mainWindow = null; });
-    mainWindow.on('minimize', (...args: unknown[]) => {
-        if (trayEnabled && tray) {
-            (args[0] as any)?.preventDefault?.();
-            mainWindow?.hide();
+        // Reject cross-origin requests (keeps the local API private to this UI)
+        const origin = req.headers.origin;
+        if (origin) {
+            let same = false;
+            try { same = new URL(origin).host === req.headers.host; } catch { /* noop */ }
+            if (!same) { res.writeHead(403); res.end('Forbidden'); return; }
         }
-    });
-    mainWindow.on('close', (event) => {
-        if (!isQuitting && trayEnabled && tray) { event.preventDefault(); mainWindow?.hide(); }
-    });
 
-    createMenu();
-    setupIpcHandlers();
+        if (url.pathname === '/events' && req.method === 'GET') {
+            res.writeHead(200, {
+                'Content-Type': 'text/event-stream; charset=utf-8',
+                'Cache-Control': 'no-cache',
+                'Connection': 'keep-alive',
+                'X-Accel-Buffering': 'no'
+            });
+            res.write('retry: 3000\n\n');
+            sseClients.add(res);
+            const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* noop */ } }, 25000);
+            req.on('close', () => { clearInterval(ping); sseClients.delete(res); });
+            return;
+        }
 
-    // hardening: block popups/window.open
-    mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-}
+        if (url.pathname.startsWith('/api/') && req.method === 'POST') {
+            const channel = url.pathname.slice('/api/'.length);
+            const handler = handlers[channel];
+            if (!handler) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: `Unknown channel: ${channel}` })); return; }
+            let body: any;
+            try { body = await readJsonBody(req); }
+            catch (e: any) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); return; }
+            try {
+                const args = Array.isArray(body?.args) ? body.args : [];
+                const result = await handler(...args);
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify(result === undefined ? null : result));
+            } catch (err: any) {
+                res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ error: err?.message || 'Internal error' }));
+            }
+            return;
+        }
 
-// ============================================================
-//  App lifecycle
-// ============================================================
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-    app.quit();
-} else {
-    app.on('second-instance', showMainWindow);
-    app.whenReady().then(createWindow);
-}
-
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('activate', () => { if (!mainWindow) createWindow(); });
-app.on('before-quit', () => {
-    isQuitting = true;
-    collector?.stop();
-    if (tray) { tray.destroy(); tray = null; }
-    cleanupAllTemp();
+        // Static files: / -> index.html, /assets/* -> assets/, else renderer/
+        let rel = decodeURIComponent(url.pathname);
+        if (rel === '/') rel = '/index.html';
+        let base = rendererDir;
+        if (rel.startsWith('/assets/')) { base = assetsDir; rel = rel.slice('/assets'.length); }
+        const resolved = path.normalize(path.join(base, rel));
+        if (!resolved.startsWith(base)) { res.writeHead(403); res.end('Forbidden'); return; }
+        if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end('Method not allowed'); return; }
+        serveFile(res, resolved);
+    } catch (err: any) {
+        try { res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('Server error: ' + (err?.message || '')); } catch { /* noop */ }
+    }
 });
+
+// ============================================================
+//  Bootstrap
+// ============================================================
+const requestedPort = parseInt(process.env.VASLER_PORT || '47821', 10) || 47821;
+const HOST = '127.0.0.1';
+const openBrowser = !process.argv.includes('--no-open') && !process.env.VASLER_NO_OPEN;
+
+// Keep the launcher marker in sync with the saved setting (heals stale/missing flags).
+syncHiddenLaunchFlag(settingsStore.load().hiddenLaunch);
+
+function launch(port: number): void {
+    const url = `http://${HOST}:${port}/`;
+    console.log(`\n  🚀 Vasler server running: ${url}\n  Press Ctrl+C to stop.\n`);
+    if (HIDDEN_MODE) console.log('  Hidden mode: use the tray icon (Open Vasler / Stop Vasler & Exit) to control the server.\n');
+    if (openBrowser) openBrowserTo(url);
+    startTrayHelper(port);
+}
+
+/** Open the UI in the default browser (no shell; direct OS launcher). */
+function openBrowserTo(url: string): void {
+    try {
+        // Launch from the home folder so the browser does not inherit the app's
+        // working directory (which would lock a portable release folder on rebuild).
+        if (process.platform === 'win32') spawn('cmd', ['/c', 'start', '', url], { cwd: os.homedir(), detached: true, stdio: 'ignore' }).unref();
+        else openWithSystem(url);
+    } catch { /* noop */ }
+}
+
+server.once('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+        // Another instance is already running — just show it.
+        const url = `http://${HOST}:${requestedPort}/`;
+        console.log(`  Vasler is already running on ${url}`);
+        if (openBrowser) openBrowserTo(url);
+        process.exit(0);
+    }
+    console.error('Server error:', err);
+    process.exit(1);
+});
+
+server.listen(requestedPort, HOST, () => {
+    paths.ensureDirSync(paths.userDataDir);
+    launch(requestedPort);
+    initializeRepositories();
+    setTimeout(async () => {
+        const res = await resolveActiveXray(true);
+        if (res.activePath) {
+            sendLog(`✅ Xray ready: v${res.validation?.version} (${res.source === 'auto' ? 'bundled' : 'custom'} @ ${res.activePath})`, 'success');
+        } else {
+            sendLog(`⚠️ No Xray binary (${res.validation?.detail || 'not found'}). Use ⬇ Download or 📂 Change Path in Settings.`, 'warning');
+        }
+    }, 1500);
+});
+
+let shuttingDown = false;
+function shutdown(): void {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try { collector?.stop(); } catch { /* noop */ }
+    cleanupAllTemp();
+    for (const res of sseClients) { try { res.end(); } catch { /* noop */ } }
+    sseClients.clear();
+    try { server.close(); } catch { /* noop */ }
+    setTimeout(() => process.exit(0), 100);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+process.on('exit', () => { try { cleanupAllTemp(); } catch { /* noop */ } });

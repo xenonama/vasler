@@ -1,5 +1,5 @@
 {
-  "version": "2.1.1",
-  "changelog": "- Secure sandboxed renderer (contextIsolation + preload bridge)\n- Xray PathManager: validate, arch/version check, auto-failover, bundled fallback\n- Real TCP connection tests + single-config test button\n- Telegram collector via multi-mirror chain (live/reader/wayback/proxy views)\n- Smart tagging, content deduplication, virtual scrolling\n- Limits & time-range, per-repo enable/disable honoured\n- CSV/JSON exports, responsive dark/light UI, dozens of fixes",
+  "version": "2.2.0",
+  "changelog": "- Electron-free: local Node.js server + browser UI, portable Vasler.bat and Windows build.bat\n- Hidden launch (on/off) for Vasler.bat with a lightweight system-tray icon (Open Vasler / Stop Vasler & Exit) and Settings > Stop server\n- Open Scanned Data: reload the configs received by the last scan in the Pinger (also from Results, auto-refresh after every collection)\n- Drop Repo: cancel only the repository currently being collected and continue with the next one\n- Proxy-aware fetching and public mirror fallbacks (jsDelivr, allorigins, codetabs, corsproxy, r.jina.ai) for filtered sources\n- Xray custom path remembered across restarts\n- Repository auto-sync interval changed from 5 minutes to 3 hours\n- Log panel toggle and log bug fixes; removed the old inert tray-icon option\n- Removed drag-and-drop file import; added GitHub Actions Windows build + release workflow",
   "downloadUrl": "https://github.com/xenonama/vasler/releases/latest"
 }

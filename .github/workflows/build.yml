@@ -1,0 +1,75 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Compile, test and package (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build, smoke test and package portable ZIP
+        shell: cmd
+        env:
+          CI: '1'
+        run: build.bat --yes
+
+      - name: Upload portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vasler-portable
+          path: release/Vasler-Portable-*.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Stop'
+          $v = Get-Content version.json -Raw | ConvertFrom-Json
+          $tag = "${{ github.ref_name }}"
+          if ("v$($v.version)" -ne $tag) {
+            throw "Tag $tag does not match version.json v$($v.version)"
+          }
+          $zip = "release/Vasler-Portable-v$($v.version).zip"
+          if (-not (Test-Path $zip)) {
+            throw "Portable ZIP not found: $zip"
+          }
+          $notes = @"
+          $($v.changelog)
+
+          **Portable ZIP:** $([IO.Path]::GetFileName($zip))
+          "@
+          $notes | Out-File -FilePath release-notes.md -Encoding utf8
+          gh release view $tag --json tagName *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed (exit $LASTEXITCODE)" }
+            gh release edit $tag --title "Vasler $tag" --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed (exit $LASTEXITCODE)" }
+          } else {
+            gh release create $tag $zip --title "Vasler $tag" --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
+          }

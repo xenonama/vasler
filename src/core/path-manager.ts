@@ -37,6 +37,11 @@ export class PathManager {
         return path.join(this.userData, 'repositories.json');
     }
 
+    /** Marker read by the portable Vasler.bat launcher: when present, start hidden. */
+    get hiddenLaunchFlag(): string {
+        return path.join(this.userData, 'hidden-launch.on');
+    }
+
     get xrayDir(): string {
         return path.join(this.userData, 'xray');
     }
@@ -49,7 +54,7 @@ export class PathManager {
         // Packaged builds must never return a path inside app.asar (ENOTDIR).
         // If cwd is tainted, force userData even in dev-like checks.
         const insideAsar = this.cwd.includes('app.asar');
-        if (!insideAsar && (process.defaultApp || process.env.VASLER_DEV)) {
+        if (!insideAsar && process.env.VASLER_DEV) {
             return path.join(this.cwd, 'proxy_output');
         }
         return path.join(this.userData, 'proxy_output');
